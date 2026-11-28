@@ -1296,6 +1296,54 @@ async fn history_result_rejected_after_target_pause_does_not_claim_peer_consumpt
     let target_probe = Arc::new(SessionProbe::default());
     let source_observe = source_probe.clone();
     let target_observe = target_probe.clone();
+    let target_ready = Arc::new(tokio::sync::Notify::new());
+    let signal_ready = target_ready.clone();
+    let target_delay_ms = std::env::var("FERROC_TEST_HISTORY_TARGET_STARTUP_MS")
+        .map(|value| value.parse::<u64>().expect("target startup delay integer"))
+        .unwrap_or(0);
+    assert!(target_delay_ms <= 3000, "bounded test-only startup delay");
+    let mut target_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(target_delay_ms)).await;
+        let result = run_with_history_observed_until(
+            target_runtime,
+            &target_creds,
+            target_history,
+            &|event| {
+                let connected = matches!(event, crate::transport::AgentEvent::Connected);
+                target_observe.event(event, start);
+                if connected {
+                    signal_ready.notify_one();
+                }
+            },
+            target_stop_rx,
+        )
+        .await;
+        target_observe.exited.store(
+            SessionProbe::stamp(start),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        result
+    });
+
+    // The source already owns a queued offer. Start its connection only after
+    // the target's real welcome proves its authenticated relay registration.
+    // This is bounded fixture setup, not an extension of the result gate below.
+    let target_online = tokio::time::timeout(Duration::from_secs(5), target_ready.notified()).await;
+    if target_online.is_err() {
+        let _ = source_stop.send(true);
+        let _ = target_stop.send(true);
+        target_task.abort();
+        let _ = target_task.await;
+        drop(source_history);
+        fixture.ra.shutdown().await;
+        fixture.rb.shutdown().await;
+        offline(&relay).await;
+        server.abort();
+        let _ = server.await;
+        panic!("target session never received authenticated welcome");
+    }
+    assert_ne!(target_probe.snapshot().0, 0);
+
     let mut source_task = tokio::spawn(async move {
         let result = run_with_history_observed_until(
             source_runtime,
@@ -1311,22 +1359,6 @@ async fn history_result_rejected_after_target_pause_does_not_claim_peer_consumpt
         );
         result
     });
-    let mut target_task = tokio::spawn(async move {
-        let result = run_with_history_observed_until(
-            target_runtime,
-            &target_creds,
-            target_history,
-            &|event| target_observe.event(event, start),
-            target_stop_rx,
-        )
-        .await;
-        target_observe.exited.store(
-            SessionProbe::stamp(start),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        result
-    });
-
     let gate = tokio::time::timeout(Duration::from_secs(5), result_ready.notified()).await;
     let gate_us = start.elapsed().as_micros();
     let source_at_gate = source_probe.snapshot();
@@ -1336,7 +1368,21 @@ async fn history_result_rejected_after_target_pause_does_not_claim_peer_consumpt
             "HISTORY_PAUSE_DIAG result_gate=false elapsed_us={gate_us} source_welcome_exit_us1={source_at_gate:?} target_welcome_exit_us1={target_at_gate:?}"
         );
     }
-    gate.expect("relay did not reach result delivery gate");
+    if gate.is_err() {
+        let _ = source_stop.send(true);
+        let _ = target_stop.send(true);
+        source_task.abort();
+        target_task.abort();
+        let source_exit = source_task.await;
+        let target_exit = target_task.await;
+        eprintln!("HISTORY_PAUSE_SESSION source={source_exit:?} target={target_exit:?}");
+        fixture.ra.shutdown().await;
+        fixture.rb.shutdown().await;
+        offline(&relay).await;
+        server.abort();
+        let _ = server.await;
+        panic!("relay did not reach result delivery gate");
+    }
     relay
         .store
         .put(
