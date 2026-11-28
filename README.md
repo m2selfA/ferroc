@@ -10,6 +10,12 @@
 
 Rust 运行时不需要 Node.js。已有 BRC relay 可继续复用；也可用同一个 `ferroc` 二进制替换它，不需要叠加新的中间服务。原生 relay 使用 axum + SQLite；浏览器管理页由 Rust 直接提供。
 
+## 下载预览版
+
+已发布 [v0.1.0-preview.8](https://github.com/m2selfA/ferroc/releases/tag/v0.1.0-preview.8)：[Windows x86_64 CLI + GUI](https://github.com/m2selfA/ferroc/releases/download/v0.1.0-preview.8/ferroc-windows-x86_64.zip)、[Linux x86_64 CLI（glibc 2.17）](https://github.com/m2selfA/ferroc/releases/download/v0.1.0-preview.8/ferroc-linux-x86_64-glibc2.17.tar.gz)、[SHA256SUMS](https://github.com/m2selfA/ferroc/releases/download/v0.1.0-preview.8/SHA256SUMS)。这是**未签名的 relay-only 预览版**；fleet 仍须显式本机配置与审批，shell 默认关闭。不会自动替换现役服务。
+
+本轮实际 tag CI、下载包及原生启动验收见[发布记录](docs/verification/release-preview8-published.md)；操作步骤见[单文件传输手册](docs/operator-single-file.md)。SHA-256 用于校验下载完整性，不等于发布者数字签名。
+
 ## 项目图标
 
 ![ferroc icon](assets/icons/128.png)
