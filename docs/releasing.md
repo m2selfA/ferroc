@@ -22,6 +22,12 @@ There is no macOS, ARM or musl artifact. All automatically created GitHub releas
 
 Both platform jobs must succeed before the publication job runs. Assets first upload to a draft prerelease, which is published only after upload succeeds. Existing releases/assets are not silently overwritten; an incomplete draft requires operator inspection before retrying. Job tokens are read-only except the final publisher's `contents: write`; checkout credentials are not persisted. Actions are pinned to commit SHA.
 
+## CI time budgets
+
+The Windows job has a90-minute total budget for setup, native verification, additional release-feature builds, packaging and upload. The shared verifier independently retains its2700-second limit per test image and1200-second limit per build phase; the larger job allowance does not change either limit. Linux retains45minutes and publication10minutes.
+
+Preview.6 passed both platforms' native verification, but its original45-minute Windows job expired after verification during the additional release-feature build. It did not publish a complete release. See [original timing and budget correction](verification/tag-preview7-job-budget.md). A successor tag must still pass every unchanged test, resource, feature, ABI and packaging gate.
+
 ## Linux glibc gate
 
 - Build host: Ubuntu 24.04; pinned Rust 1.98.0, cargo-zigbuild 0.24.1 and Zig 0.14.1.
