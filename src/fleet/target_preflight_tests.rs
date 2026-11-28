@@ -59,7 +59,7 @@ fn private_root() -> (tempfile::TempDir, PathBuf) {
 #[test]
 fn absent_destinations_under_existing_private_parents_are_observed() {
     let (_t, root) = private_root();
-    fs::create_dir(root.join("sub")).unwrap();
+    make_directory(&root.join("sub")).unwrap();
     let rt = runtime(&root);
     let plan = plan(
         vec![d("sub"), f("sub/a.bin", 3, 1), f("b.bin", 5, 2)],
@@ -320,7 +320,7 @@ fn cancellation_before_and_after_first_entry_returns_no_preflight() {
 #[test]
 fn native_parent_handle_denies_rename_only_for_the_duration_of_one_observation() {
     let (_t, root) = private_root();
-    fs::create_dir(root.join("sub")).unwrap();
+    make_directory(&root.join("sub")).unwrap();
     let rt = runtime(&root);
     let plan = plan(vec![d("sub"), f("sub/a.bin", 1, 1)], &root);
     let moved = root.parent().unwrap().join("moved");
@@ -609,7 +609,7 @@ fn native_target_preflight_probe() {
 #[test]
 fn explicit_mode_lists_missing_directories_without_creating_them() {
     let (_t, root) = private_root();
-    fs::create_dir(root.join("sub")).unwrap();
+    make_directory(&root.join("sub")).unwrap();
     let rt = runtime(&root);
     let plan = plan(
         vec![d("sub"), d("sub/deep"), f("sub/deep/a.bin", 3, 1)],

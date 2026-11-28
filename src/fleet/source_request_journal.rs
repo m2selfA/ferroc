@@ -378,7 +378,14 @@ mod tests {
         let dir = f.source_db.parent().unwrap().join("crash-probe");
         crate::fleet::identity::make_directory(&dir).unwrap();
         let path = dir.join("source-task.db");
-        std::fs::copy(&f.source_db, &path).unwrap();
+        // Keep copied DB fixtures private even when an elevated Windows token
+        // would assign the Administrators group as a newly copied file's owner.
+        {
+            let mut source = std::fs::File::open(&f.source_db).unwrap();
+            let mut target = crate::fleet::identity::new_private(&path).unwrap();
+            std::io::copy(&mut source, &mut target).unwrap();
+            target.sync_all().unwrap();
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -511,7 +518,12 @@ mod tests {
         let f = backend_fixture(b"abc");
         let a = approve(&f);
         let copy = f.source_db.with_file_name("copy.db");
-        std::fs::copy(&f.source_db, &copy).unwrap();
+        {
+            let mut source = std::fs::File::open(&f.source_db).unwrap();
+            let mut target = crate::fleet::identity::new_private(&copy).unwrap();
+            std::io::copy(&mut source, &mut target).unwrap();
+            target.sync_all().unwrap();
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
