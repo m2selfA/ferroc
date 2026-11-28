@@ -72,6 +72,11 @@ pub struct HostReceiver<'h, 'r> {
     renewal: Option<ReceiverRenewal>,
     /// Bytes appended since the last grouped durability point.
     unsynced: u64,
+    /// Explicit retained-checkpoint cadence for a fresh or resumed receiver.
+    /// None keeps the ordinary receiver path unchanged.
+    checkpoint_interval: Option<u64>,
+    /// Last prefix that was re-hashed and committed as retained metadata.
+    checkpointed: u64,
     /// Last received-byte count already committed to the journal. Persisting
     /// every 64 KiB chunk costs one SQLite commit per chunk, which dominates a
     /// large transfer; the in-memory ranges stay authoritative for ACKs and the
@@ -216,6 +221,8 @@ impl<'r> FleetHost<'r> {
             flow_ack: None,
             renewal: None,
             unsynced: 0,
+            checkpoint_interval: None,
+            checkpointed: 0,
             persisted: 0,
             operation,
         })
@@ -811,9 +818,16 @@ impl<'h, 'r> HostReceiver<'h, 'r> {
         // re-hashes the whole stage, and a crash loses only unsynced stage tail,
         // which leaves the stage (and its debt) with no target file.
         self.unsynced += written;
-        if self.unsynced >= SYNC_EVERY {
+        let checkpoint_due = self.checkpoint_interval.is_some_and(|interval| {
+            self.ranges.contiguous().saturating_sub(self.checkpointed) >= interval
+        });
+        if self.unsynced >= SYNC_EVERY || checkpoint_due {
             self.file.sync_data()?;
             self.unsynced = 0;
+        }
+        if checkpoint_due {
+            let checkpoint = self.capture_retained_checkpoint()?;
+            self.checkpointed = checkpoint.bytes();
         }
         Ok(admission)
     }

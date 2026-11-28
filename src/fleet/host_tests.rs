@@ -110,6 +110,215 @@ fn second_runtime_same_database_cannot_bypass_native_fence() {
     assert_eq!(next.status().unwrap().mode, HostMode::Paused);
 }
 #[test]
+fn local_target_history_reads_existing_rows_on_query_only_connection() {
+    let (_t, path, runtime) = fixture();
+    let host = runtime
+        .open_fleet_host(&path, InventoryLimits::default())
+        .unwrap();
+    host.resume().unwrap();
+    let approved = job(&path, 66, 3);
+    let key = JobKey::from_job(&approved);
+    let expected_digest = approved.digest().unwrap();
+    let before = host.admit(approved, 200).unwrap().snapshot;
+    host.pause().unwrap();
+    host.with_database(false, |db| {
+        db.connection.execute_batch("PRAGMA query_only=ON;")?;
+        db.connection.busy_timeout(Duration::from_millis(173))?;
+        Ok(())
+    })
+    .unwrap();
+
+    let view = host.observe_local_history(&key).unwrap().unwrap();
+    assert_eq!(view.job_key(), &key);
+    assert_eq!(view.job_digest(), expected_digest);
+    assert_eq!(view.phase(), before.phase());
+    assert!(!view.target_settled_locally());
+    assert_eq!(view.receipt(), None);
+    assert_eq!(
+        view.remote_ack_delivery(),
+        super::super::journal::RemoteAckDelivery::Unknown,
+    );
+    assert_eq!(host.observe_local_history(&key).unwrap(), Some(view));
+    let missing = JobKey::from_job(&job(&path, 67, 3));
+    assert_eq!(host.observe_local_history(&missing).unwrap(), None);
+    assert_eq!(host.status().unwrap().mode, HostMode::Paused);
+    assert_eq!(host.status().unwrap().in_flight, 0);
+
+    host.with_database(false, |db| {
+        for (pragma, expected) in [("PRAGMA query_only", 1_i64), ("PRAGMA busy_timeout", 173)] {
+            assert_eq!(
+                db.connection
+                    .query_row(pragma, [], |row| row.get::<_, i64>(0))?,
+                expected,
+                "historical query changed {pragma}",
+            );
+        }
+        assert!(db.connection.is_autocommit());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(host.inventory().unwrap().recorded_usage(), (3, 1));
+    host.close().unwrap();
+    assert!(host.observe_local_history(&key).is_err());
+}
+
+#[test]
+fn local_target_history_reads_while_an_independent_wal_writer_holds_admission() {
+    let (_t, path, runtime) = fixture();
+    let host = runtime
+        .open_fleet_host(&path, InventoryLimits::default())
+        .unwrap();
+    host.resume().unwrap();
+    let approved = job(&path, 68, 3);
+    let key = JobKey::from_job(&approved);
+    let before = host.admit(approved, 200).unwrap().snapshot;
+    host.pause().unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    let bodies = |db: &rusqlite::Connection| -> Vec<(String, i64, String)> {
+        db.prepare("SELECT k,revision,body FROM ferroc_fleet_jobs_v1 ORDER BY k")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let original = bodies(&reader);
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch("BEGIN IMMEDIATE;UPDATE sentinel SET v='uncommitted writer';")
+        .unwrap();
+    assert!(!writer.is_autocommit());
+    let view = host.observe_local_history(&key).unwrap().unwrap();
+    assert_eq!(view.phase(), before.phase());
+    assert_eq!(view.receipt(), None);
+    assert!(
+        !writer.is_autocommit(),
+        "read query ended another connection's transaction"
+    );
+    assert_eq!(bodies(&reader), original);
+    assert_eq!(
+        reader
+            .query_row("SELECT v FROM sentinel", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "keep",
+    );
+    assert_eq!(host.inventory().unwrap().recorded_usage(), (3, 1));
+    writer.execute_batch("ROLLBACK;").unwrap();
+    host.close().unwrap();
+}
+
+#[test]
+fn local_target_history_never_initializes_missing_or_future_schema() {
+    for mode in [0, 1] {
+        let (_t, path, runtime) = fixture();
+        let host = runtime
+            .open_fleet_host(&path, InventoryLimits::default())
+            .unwrap();
+        let key = JobKey::from_job(&job(&path, 70, 3));
+        host.with_database(false, |db| {
+            if mode == 0 {
+                db.connection
+                    .execute_batch("DROP TABLE ferroc_fleet_meta;")?;
+            } else {
+                db.connection
+                    .execute("UPDATE ferroc_fleet_meta SET version=99", [])?;
+            }
+            db.connection.execute_batch("PRAGMA query_only=ON;")?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(host.observe_local_history(&key).is_err());
+        host.with_database(false, |db| {
+            assert!(db.connection.is_autocommit());
+            assert_eq!(
+                db.connection
+                    .query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0))?,
+                1
+            );
+            if mode == 0 {
+                assert_eq!(
+                    db.connection.query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE name='ferroc_fleet_meta'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    0
+                );
+            } else {
+                assert_eq!(
+                    db.connection
+                        .query_row("SELECT version FROM ferroc_fleet_meta", [], |r| r
+                            .get::<_, i64>(0))?,
+                    99
+                );
+            }
+            assert_eq!(
+                db.connection
+                    .query_row("SELECT v FROM sentinel", [], |r| r.get::<_, String>(0))?,
+                "keep"
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(host.status().unwrap().in_flight, 0);
+        host.close().unwrap();
+    }
+}
+
+#[test]
+fn local_target_history_rejects_corrupt_row_without_repair_or_transaction_leak() {
+    let (_t, path, runtime) = fixture();
+    let host = runtime
+        .open_fleet_host(&path, InventoryLimits::default())
+        .unwrap();
+    host.resume().unwrap();
+    let approved = job(&path, 72, 3);
+    let key = JobKey::from_job(&approved);
+    let before = host.admit(approved, 200).unwrap().snapshot;
+    host.pause().unwrap();
+    host.with_database(false, |db| {
+        db.connection
+            .execute("UPDATE ferroc_fleet_jobs_v1 SET revision=revision+1", [])?;
+        db.connection.execute_batch("PRAGMA query_only=ON;")?;
+        db.connection.busy_timeout(Duration::from_millis(179))?;
+        Ok(())
+    })
+    .unwrap();
+    let error = host.observe_local_history(&key).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("journal indexed context/digest/revision mismatch"),
+        "{error:#}"
+    );
+    host.with_database(false, |db| {
+        assert!(db.connection.is_autocommit());
+        let (revision, body): (u64, String) =
+            db.connection
+                .query_row("SELECT revision,body FROM ferroc_fleet_jobs_v1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+        assert_eq!(revision, before.revision() + 1);
+        let original: Snapshot = serde_json::from_str(&body)?;
+        assert_eq!(original.revision(), before.revision());
+        assert_eq!(
+            db.connection
+                .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))?,
+            179
+        );
+        assert_eq!(
+            db.connection
+                .query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(host.status().unwrap().in_flight, 0);
+    host.close().unwrap();
+}
+
+#[test]
 fn host_and_actual_runtime_write_both_wait_for_the_same_real_fs_gate() {
     let (_t, path, runtime) = fixture();
     let host = runtime

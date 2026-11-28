@@ -18,6 +18,8 @@ use axum::{
 use futures_util::SinkExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(all(test, feature = "fleet-core"))]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -79,14 +81,22 @@ struct Connected {
     setup_scope: Option<Uuid>,
     #[cfg(feature = "fleet-core")]
     route_scope: Option<Uuid>,
+    #[cfg(feature = "fleet-core")]
+    history_enabled: bool,
+    #[cfg(feature = "fleet-core")]
+    history_version: Option<u16>,
 }
 enum Outbound {
     #[cfg(feature = "fleet-core")]
     Setup(crate::fleet::setup_broker::Delivery),
     #[cfg(feature = "fleet-core")]
     Data(crate::fleet::route_control::RouteDelivery),
+    #[cfg(feature = "fleet-core")]
+    History(Value),
     Frame(Value),
     Close,
+    #[cfg(all(test, feature = "fleet-core"))]
+    DropConnection,
 }
 struct Pending {
     device: String,
@@ -103,6 +113,12 @@ impl Drop for PendingLease<'_> {
     }
 }
 #[cfg(feature = "fleet-core")]
+#[path = "fleet/history_relay.rs"]
+mod history_control;
+#[cfg(feature = "fleet-core")]
+#[derive(Clone, Copy)]
+struct HistoryRouter;
+#[cfg(feature = "fleet-core")]
 #[path = "fleet/route_relay.rs"]
 mod route_control;
 #[cfg(feature = "fleet-core")]
@@ -116,6 +132,20 @@ pub struct Relay {
     pub(crate) login_gate: tokio::sync::Mutex<(u32, i64)>,
     devices: Mutex<HashMap<String, Connected>>,
     pending: Mutex<HashMap<String, Pending>>,
+    #[cfg(all(test, feature = "fleet-core"))]
+    drop_history_results: AtomicBool,
+    #[cfg(all(test, feature = "fleet-core"))]
+    history_result_delay_ms: AtomicU64,
+    #[cfg(all(test, feature = "fleet-core"))]
+    history_result_ready: Arc<tokio::sync::Notify>,
+    #[cfg(all(test, feature = "fleet-core"))]
+    hold_next_history_result: AtomicBool,
+    #[cfg(all(test, feature = "fleet-core"))]
+    history_result_release: Arc<tokio::sync::Notify>,
+    #[cfg(all(test, feature = "fleet-core"))]
+    drop_next_history_result_socket: AtomicBool,
+    #[cfg(all(test, feature = "fleet-core"))]
+    hold_dropped_history_result: AtomicBool,
 }
 impl Relay {
     pub fn new(db: &Path, public_url: &str, password: &str) -> Result<Arc<Self>> {
@@ -144,8 +174,58 @@ impl Relay {
             login_gate: tokio::sync::Mutex::new((0, 0)),
             devices: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            #[cfg(all(test, feature = "fleet-core"))]
+            drop_history_results: AtomicBool::new(false),
+            #[cfg(all(test, feature = "fleet-core"))]
+            history_result_delay_ms: AtomicU64::new(0),
+            #[cfg(all(test, feature = "fleet-core"))]
+            history_result_ready: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(all(test, feature = "fleet-core"))]
+            hold_next_history_result: AtomicBool::new(false),
+            #[cfg(all(test, feature = "fleet-core"))]
+            history_result_release: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(all(test, feature = "fleet-core"))]
+            drop_next_history_result_socket: AtomicBool::new(false),
+            #[cfg(all(test, feature = "fleet-core"))]
+            hold_dropped_history_result: AtomicBool::new(false),
         }))
     }
+    #[cfg(all(test, feature = "fleet-core"))]
+    pub(crate) fn set_drop_history_results_for_test(&self, enabled: bool) {
+        self.drop_history_results.store(enabled, Ordering::SeqCst);
+    }
+
+    #[cfg(all(test, feature = "fleet-core"))]
+    pub(crate) fn drop_history_results_for_test(&self) -> bool {
+        self.drop_history_results.load(Ordering::SeqCst)
+    }
+
+    #[cfg(all(test, feature = "fleet-core"))]
+    pub(crate) fn set_history_result_delay_for_test(&self, millis: u64) {
+        self.history_result_delay_ms.store(millis, Ordering::SeqCst);
+    }
+
+    #[cfg(all(test, feature = "fleet-core"))]
+    pub(crate) fn history_result_delay_for_test(&self) -> u64 {
+        self.history_result_delay_ms.load(Ordering::SeqCst)
+    }
+
+    #[cfg(all(test, feature = "fleet-core"))]
+    pub(crate) fn hold_next_history_result_for_test(&self) -> Arc<tokio::sync::Notify> {
+        self.hold_next_history_result.store(true, Ordering::SeqCst);
+        self.history_result_release.clone()
+    }
+
+    #[cfg(all(test, feature = "fleet-core"))]
+    pub(crate) fn history_result_ready_for_test(&self) -> Arc<tokio::sync::Notify> {
+        self.history_result_ready.clone()
+    }
+
+    #[cfg(all(test, feature = "fleet-core"))]
+    pub(crate) fn notify_history_result_ready_for_test(&self) {
+        self.history_result_ready.notify_one();
+    }
+
     pub fn router(self: Arc<Self>) -> Router {
         self.router_extra(Router::new())
     }
@@ -156,6 +236,13 @@ impl Relay {
             crate::fleet::setup_broker::SetupBroker::default(),
         )))
     }
+    /// Explicit history-query forwarding on this same relay/listener/store.
+    /// No setup or DATA capability is advertised by this route alone.
+    #[cfg(feature = "fleet-core")]
+    pub fn router_with_history(self: Arc<Self>) -> Router {
+        self.router_extra(Router::new())
+            .layer(axum::Extension(HistoryRouter))
+    }
     /// Explicit default-off candidate route on this SAME relay/listener/store.
     #[cfg(feature = "fleet-core")]
     pub fn router_with_fleet(
@@ -163,6 +250,7 @@ impl Relay {
         fleet: Arc<crate::fleet::relay_channel::FleetRelay>,
     ) -> Router {
         self.router_extra(crate::fleet::relay_channel::routes(fleet))
+            .layer(axum::Extension(HistoryRouter))
             .layer(axum::Extension(Arc::new(
                 crate::fleet::setup_broker::SetupBroker::default(),
             )))
@@ -174,6 +262,16 @@ impl Relay {
         self: Arc<Self>,
         local: crate::fleet::route_control::ApprovedDataRoutes,
     ) -> Router {
+        self.router_with_local_route_approvals(local).0
+    }
+    /// Explicit native LOCAL route-approval control on the same listener/store.
+    /// The returned weak scope handle is never exposed over HTTP/MCP or /ws.
+    /// Approval does not sign a grant or establish either peer's file authority.
+    #[cfg(feature = "fleet-core")]
+    pub fn router_with_local_route_approvals(
+        self: Arc<Self>,
+        local: crate::fleet::route_control::ApprovedDataRoutes,
+    ) -> (Router, crate::fleet::route_control::LocalRouteApprovals) {
         let broker = Arc::new(crate::fleet::setup_broker::SetupBroker::default());
         let fleet = Arc::new(crate::fleet::relay_channel::FleetRelay::new());
         let control = Arc::new(crate::fleet::route_control::RouteControl::new(
@@ -181,9 +279,13 @@ impl Relay {
             fleet.clone(),
             local,
         ));
-        self.router_extra(crate::fleet::relay_channel::routes(fleet))
+        let approvals = control.local_approvals();
+        let router = self
+            .router_extra(crate::fleet::relay_channel::routes(fleet))
+            .layer(axum::Extension(HistoryRouter))
             .layer(axum::Extension(broker))
-            .layer(axum::Extension(control))
+            .layer(axum::Extension(control));
+        (router, approvals)
     }
     fn router_extra(self: Arc<Self>, extra: Router<Arc<Self>>) -> Router {
         let router = Router::new()
@@ -251,6 +353,12 @@ impl Relay {
         if let Some(d) = self.devices.lock().expect("devices lock").remove(id) {
             let _ = d.tx.try_send(Outbound::Close);
         }
+    }
+    #[cfg(all(test, feature = "fleet-core"))]
+    pub(crate) fn drop_connection_for_test(&self, id: &str) {
+        let devices = self.devices.lock().expect("devices lock");
+        let d = devices.get(id).expect("fixture connection exists");
+        assert!(d.tx.try_send(Outbound::DropConnection).is_ok());
     }
     pub(crate) fn listed_devices(&self) -> Result<Value> {
         let records = self.store.list("device")?;
@@ -424,6 +532,7 @@ async fn upgrade(
     #[cfg(feature = "fleet-core")] data: Option<
         axum::Extension<Arc<crate::fleet::route_control::RouteControl>>,
     >,
+    #[cfg(feature = "fleet-core")] history_router: Option<axum::Extension<HistoryRouter>>,
     #[cfg(feature = "fleet-core")] axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     h: HeaderMap,
     ws: WebSocketUpgrade,
@@ -443,6 +552,8 @@ async fn upgrade(
         && uri.query().is_none();
     #[cfg(feature = "fleet-core")]
     let setup = setup.map(|v| v.0);
+    #[cfg(feature = "fleet-core")]
+    let history_mounted = history_router.is_some();
     Ok(ws
         .max_message_size(MAX_FRAME)
         .max_frame_size(MAX_FRAME)
@@ -453,10 +564,13 @@ async fn upgrade(
                     s,
                     id,
                     ws,
-                    setup,
-                    data.map(|v| v.0),
-                    token_hash,
-                    setup_headers,
+                    SocketOptions {
+                        setup,
+                        data: data.map(|v| v.0),
+                        token_hash,
+                        setup_headers,
+                        history_mounted,
+                    },
                 )
             }
             #[cfg(not(feature = "fleet-core"))]
@@ -474,15 +588,28 @@ async fn send(ws: &mut WebSocket, v: Value) -> Result<()> {
     .await??;
     Ok(())
 }
+#[cfg(feature = "fleet-core")]
+struct SocketOptions {
+    setup: Option<Arc<crate::fleet::setup_broker::SetupBroker>>,
+    data: Option<Arc<crate::fleet::route_control::RouteControl>>,
+    token_hash: String,
+    setup_headers: bool,
+    history_mounted: bool,
+}
 async fn socket(
     s: Arc<Relay>,
     id: String,
     mut ws: WebSocket,
-    #[cfg(feature = "fleet-core")] setup: Option<Arc<crate::fleet::setup_broker::SetupBroker>>,
-    #[cfg(feature = "fleet-core")] data: Option<Arc<crate::fleet::route_control::RouteControl>>,
-    #[cfg(feature = "fleet-core")] token_hash: String,
-    #[cfg(feature = "fleet-core")] setup_headers: bool,
+    #[cfg(feature = "fleet-core")] options: SocketOptions,
 ) {
+    #[cfg(feature = "fleet-core")]
+    let SocketOptions {
+        setup,
+        data,
+        token_hash,
+        setup_headers,
+        history_mounted,
+    } = options;
     let generation = random();
     let run=async {
         let msg=timeout(Duration::from_secs(15),ws.recv()).await?.context("no hello")??;
@@ -503,6 +630,17 @@ async fn socket(
             true
         } else { false };
         #[cfg(feature = "fleet-core")]
+        let history_version = if let Some(cap) = hello.get("fleetHistoryProtocol") {
+            let version = cap.as_u64().context("history protocol version missing")?;
+            ensure!(matches!(version, 1 | 2) && history_mounted, "history control unavailable or invalid negotiation");
+            setup_control::device_valid(&s, &id, &token_hash)?;
+            Some(version as u16)
+        } else {
+            None
+        };
+        #[cfg(feature = "fleet-core")]
+        let history_enabled = history_version.is_some();
+        #[cfg(feature = "fleet-core")]
         let data_enabled=if let Some(cap)=hello.get("fleetDataProtocol"){
             if !(cap.as_u64()==Some(1) && setup_enabled && data.is_some()){
                 send(&mut ws,json!({"type":"error","code":"FLEET_DATA_UNAVAILABLE","message":"DATA routing disabled or invalid negotiation","fatal":true})).await?;
@@ -515,12 +653,16 @@ async fn socket(
             #[cfg(feature = "fleet-core")] token_hash:token_hash.clone(),
             #[cfg(feature = "fleet-core")] setup_scope:setup.as_ref().filter(|_|setup_enabled).map(|b|b.scope()),
             #[cfg(feature = "fleet-core")] route_scope:data.as_ref().filter(|_|data_enabled).map(|b|b.scope()),
+            #[cfg(feature = "fleet-core")] history_enabled,
+            #[cfg(feature = "fleet-core")] history_version,
         }){let _=old.tx.try_send(Outbound::Close);}}
         let welcome=json!({"type":"welcome","protocol":1,"relayVersion":env!("CARGO_PKG_VERSION"),"serverTime":now()*1000});
         #[cfg(feature = "fleet-core")]
         let welcome=if setup_enabled {let mut v=welcome;v["fleetSetupProtocol"]=json!(1);v}else{welcome};
         #[cfg(feature = "fleet-core")]
         let welcome=if data_enabled{let mut v=welcome;v["fleetDataProtocol"]=json!(1);v}else{welcome};
+        #[cfg(feature = "fleet-core")]
+        let welcome=if let Some(version)=history_version{let mut v=welcome;v["fleetHistoryProtocol"]=json!(version);v}else{welcome};
         send(&mut ws,welcome).await?;
         let mut heartbeat=tokio::time::interval(Duration::from_secs(20));let mut seen=Instant::now();
         loop{
@@ -546,6 +688,31 @@ async fn socket(
                         result?;control.sent(&delivery);
                     },
                     #[cfg(feature = "fleet-core")]
+                    Some(Outbound::History(frame))=>{
+                        ensure!(history_enabled, "native history not negotiated");
+                        #[cfg(test)]
+                        if frame["stage"] == "result" {
+                            s.notify_history_result_ready_for_test();
+                            if s.drop_next_history_result_socket.swap(false, Ordering::SeqCst) {
+                                // Preserve the original successor hold. Only the
+                                // explicit MCP fixture may hold a dropped result.
+                                if s.hold_dropped_history_result.swap(false, Ordering::SeqCst) {
+                                    s.history_result_release.notified().await;
+                                }
+                                break;
+                            }
+                            if s.hold_next_history_result.swap(false, Ordering::SeqCst) {
+                                s.history_result_release.notified().await;
+                            }
+                            let delay = s.history_result_delay_for_test();
+                            if delay != 0 {
+                                tokio::time::sleep(Duration::from_millis(delay)).await;
+                            }
+                        }
+                        history_control::delivery_allowed(&s, &id, &generation, &token_hash)?;
+                        timeout(Duration::from_secs(5), ws.send(Message::Text(frame.to_string().into()))).await??;
+                    },
+                    #[cfg(feature = "fleet-core")]
                     Some(Outbound::Setup(delivery))=>{
                         let broker=setup.as_ref().context("native setup unavailable")?;
                         if setup_control::may_deliver(&s,broker,&delivery,&id,&generation).is_err(){broker.failed(&delivery);continue;}
@@ -553,6 +720,8 @@ async fn socket(
                         if result.is_err(){broker.failed(&delivery);}
                         result?;broker.sent(&delivery);
                     },
+                    #[cfg(all(test, feature = "fleet-core"))]
+                    Some(Outbound::DropConnection)=>break,
                     _=>{let _=ws.send(Message::Close(Some(axum::extract::ws::CloseFrame{code:4401,reason:"device revoked or connection replaced".into()}))).await;break;}
                 },
                 msg=ws.recv()=>{
@@ -570,6 +739,11 @@ async fn socket(
                                         send(&mut ws,json!({"type":"error","code":"FLEET_DATA_REJECTED","message":"DATA routing declaration rejected; no retry in this approval","fatal":true})).await?;
                                         anyhow::bail!("DATA declaration rejected");
                                     }
+                                },
+                                #[cfg(feature = "fleet-core")]
+                                Some("fleetHistory")=>{
+                                    ensure!(history_enabled, "native history not negotiated");
+                                    history_control::forward(&s, &id, &generation, &token_hash, &text)?;
                                 },
                                 #[cfg(feature = "fleet-core")]
                                 Some("fleetSetup")=>{

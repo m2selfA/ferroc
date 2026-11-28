@@ -647,10 +647,23 @@ fn real_revocation_after_readback_refuses_native_publication_and_retains_owned_s
     let path = stage.stage_path().to_path_buf();
     // Start the real 800ms grant after pure fixture filesystem preparation.
     // This tests revocation, not whether unrelated parallel IO expired setup.
+    let started = std::time::Instant::now();
     let (_, mut receiver) = offer.pair(ClockSample::now());
-    let verified = stage
-        .verify_with(job.sha256, || receiver.check_commit_admission())
-        .unwrap();
+    let paired = started.elapsed();
+    let mut checks = 0;
+    let mut last_check = None;
+    let readback = stage.verify_with(job.sha256, || {
+        checks += 1;
+        last_check = Some(started.elapsed());
+        receiver.check_commit_admission()
+    });
+    eprintln!(
+        "LEASE_READBACK_DIAG paired_us={} finished_us={} checks={checks} last_check={last_check:?} ok={}",
+        paired.as_micros(),
+        started.elapsed().as_micros(),
+        readback.is_ok()
+    );
+    let verified = readback.unwrap();
     receiver.revoke();
     let rejected = verified
         .publish_with(|| receiver.check_commit_admission())

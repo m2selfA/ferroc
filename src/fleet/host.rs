@@ -5,7 +5,7 @@ use super::{
     fence::{FencedConnection, OwnerFence},
     inventory::{InventoryLimits, RecoveryInventory},
     job::JobSpec,
-    journal::{JobKey, Snapshot},
+    journal::{JobKey, LocalTargetHistory, Snapshot},
     reconcile::{AbsenceApproval, Reconciliation},
 };
 use crate::runtime::Runtime;
@@ -71,7 +71,12 @@ pub(crate) struct HostRegistration {
     pub(crate) control: std::sync::Weak<HostControl>,
     pub(crate) tasks: Option<super::transfer_tasks::TransferTasks>,
     pub(crate) setup: std::sync::Weak<super::setup_agent::SetupControl>,
+    pub(crate) local_rounds: std::sync::Weak<super::local_rounds::LocalRoundRegistry>,
+    pub(crate) history_queries: std::sync::Weak<super::history_query::QueryControl>,
+    pub(crate) history_backend:
+        std::sync::Weak<super::history_query_backend::HistoryBackendControl>,
     pub(crate) mcp: Option<std::sync::Arc<super::mcp_transfer::McpTransfer>>,
+    pub(crate) history_mcp: Option<std::sync::Arc<super::history_mcp::HistoryMcp>>,
 }
 // Shared lifecycle only, not DB ownership; Runtime holds just a Weak registration.
 pub(crate) struct HostControl {
@@ -458,6 +463,49 @@ impl<'r> FleetHost<'r> {
     pub fn get(&self, key: &JobKey) -> Result<Option<Snapshot>> {
         self.with_database(false, |db| db.journal()?.get(key))
     }
+    /// Read one target row through this host's existing native fence.
+    ///
+    /// The result is local historical evidence only. It does not query a peer,
+    /// recover a lost ACK, reopen a target, or create a source-side task index.
+    pub fn observe_local_history(&self, key: &JobKey) -> Result<Option<LocalTargetHistory>> {
+        self.with_database(false, |db| {
+            super::journal::Journal::local_target_history(&mut db.connection, &db.fence, key)
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn history_query_test_connection<T>(
+        &self,
+        action: impl FnOnce(&mut rusqlite::Connection) -> T,
+    ) -> T {
+        self.with_database(false, |db| Ok(action(&mut db.connection)))
+            .unwrap()
+    }
+    pub(crate) fn check_history_query_runtime(&self, runtime: &Runtime) -> Result<()> {
+        ensure!(
+            std::ptr::eq(self.attachment.runtime, runtime),
+            "history query belongs to another Runtime"
+        );
+        Ok(())
+    }
+    /// Confirmed native query path: existing same-Runtime host, exact approved
+    /// DB/parent objects, no waiting for the Host DB or another SQLite writer.
+    /// Public callers cannot supply a historical DTO as read authority.
+    pub(super) fn observe_query_history(
+        &self,
+        runtime: &Runtime,
+        approved: &super::history_query::read::ApprovedDatabase,
+        key: &JobKey,
+    ) -> Result<Option<LocalTargetHistory>> {
+        self.check_history_query_runtime(runtime)?;
+        let _operation = self.enter(false)?;
+        let mut db = self
+            .database
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("history host database busy/unavailable"))?;
+        let db = db.as_mut().context("host database closed")?;
+        approved.read_connection(&mut db.connection, &db.fence, key)
+    }
+
     /// Read-only: every persisted obligation row. No admission, release, stage
     /// creation or publication; callers still need the real fence/database.
     pub fn obligations(&self) -> Result<Vec<Snapshot>> {
@@ -523,6 +571,26 @@ impl<'r> FleetHost<'r> {
             self.gate.clone(),
             max_prefix_bytes,
         )
+    }
+    /// LOCAL read-only pre-takeover observation. Never changes host mode or
+    /// row ownership and never returns a recovery/admission capability.
+    pub fn observe_recovery_draft(
+        &self,
+        key: &JobKey,
+        expected_owner: Uuid,
+        expected_revision: u64,
+        max_prefix_bytes: u64,
+    ) -> Result<super::checkpoint_readback::RecoveryDraftObservation> {
+        self.with_database(false, |db| {
+            db.observe_recovery_draft(
+                key,
+                &self.attachment.runtime.policy,
+                self.gate.clone(),
+                max_prefix_bytes,
+                expected_owner,
+                expected_revision,
+            )
+        })
     }
     pub fn inspect_allocation(&self, key: &JobKey) -> Result<Reconciliation> {
         self.with_database(false, |db| {

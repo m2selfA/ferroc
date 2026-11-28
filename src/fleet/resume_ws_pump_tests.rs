@@ -152,7 +152,7 @@ async fn actual_resumed_pumps_tcp_ws_reach_authenticated_receipt_sql_and_file() 
 }
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn linux_resumed_pump_reaches_finish_but_named_publish_retains_full_debt() {
+async fn linux_resumed_pump_reaches_finish_and_settles_named_stage() {
     for (data, prefix) in [
         (vec![], 0),
         (b"abcdefgh".to_vec(), 3),
@@ -180,24 +180,17 @@ async fn linux_resumed_pump_reaches_finish_but_named_publish_retains_full_debt()
             .unwrap();
         let w = SourceWindow::resuming(file, 8).unwrap();
         let (source, target) = run_pair!(w, recv, f, grant);
-        let error = target.unwrap_err();
-        assert!(
-            format!("{error:#}")
-                .contains("Linux publication requires the explicit anonymous owner"),
-            "{error:#}"
-        );
-        assert!(source.is_err());
+        let target = target.unwrap_or_else(|e| panic!("target pump failed: {e:#}"));
+        let source = source.unwrap_or_else(|e| panic!("source pump failed: {e:#}"));
         let row = host.get(&key).unwrap().unwrap();
-        assert!(row.data_seal().is_some());
-        assert!(row.intent().is_some());
-        assert!(row.receipt().is_none());
-        assert_ne!(row.phase(), Phase::Completed);
-        assert_eq!(std::fs::read(&f.stage).unwrap(), data);
-        assert!(!Path::new(&f.old.destination_path).exists());
-        assert_eq!(
-            host.inventory().unwrap().recorded_usage(),
-            (data.len() as u64, 1)
-        );
+        assert_eq!(source.receipt(), &target);
+        assert_eq!(row.receipt(), Some(&target));
+        assert_eq!(row.phase(), Phase::Completed);
+        assert_eq!(row.received(), data.len() as u64);
+        assert!(row.stage().is_none());
+        assert!(!f.stage.exists());
+        assert_eq!(std::fs::read(&f.old.destination_path).unwrap(), data);
+        assert_eq!(host.inventory().unwrap().recorded_usage(), (0, 0));
         assert_eq!(schema(&f.path), 13);
         assert_eq!(host.status().unwrap().in_flight, 0);
         host.close().unwrap();

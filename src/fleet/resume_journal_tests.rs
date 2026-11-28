@@ -174,6 +174,35 @@ impl Round {
             self.next.grant().issued_at_ms,
         )
     }
+    fn fresh_next(
+        &self,
+        old: &Snapshot,
+        data: &[u8],
+        idempotency_key: &str,
+    ) -> (ValidatedGrant, ResumeProposal) {
+        let mut job = old.job().clone();
+        job.transfer_id = Uuid::new_v4();
+        job.file_id = Uuid::new_v4();
+        job.idempotency_key = idempotency_key.into();
+        let mut grant = Offer::new(&self.path, data, 1).g.grant().clone();
+        grant.binding.transfer_id = job.transfer_id;
+        grant.binding.file_id = job.file_id;
+        grant.binding.source_session = Uuid::new_v4();
+        grant.binding.target_session = Uuid::new_v4();
+        grant.binding.authorization_id = Uuid::new_v4();
+        grant.binding.key_epoch = Uuid::new_v4();
+        grant.job_digest = job.digest().unwrap();
+        let next = grant
+            .validate_for_profile(job, LeaseProfile::SingleOwner)
+            .unwrap();
+        let condition = ResumeProposal::build(
+            old.job(),
+            old.retained_stage().unwrap().checkpoint().unwrap(),
+            &next,
+        )
+        .unwrap();
+        (next, condition)
+    }
     fn old_bytes(&mut self) -> Vec<u8> {
         serde_json::to_vec(
             &self
@@ -246,6 +275,116 @@ fn one_transaction_moves_one_allocation_but_never_restores_received_coverage() {
     assert_eq!(f.usage(), (8, 1));
     assert_eq!(std::fs::read(&path).unwrap(), old_bytes);
     assert!(!Path::new(new.job().destination_path.as_str()).exists());
+}
+#[test]
+fn repeated_migration_keeps_bounded_reciprocal_history_and_rejects_missing_historical_peer() {
+    let data = b"abcdefgh";
+    let mut f = round(data, 1, 1);
+    let (first_old, first_new) = f.migrate().unwrap();
+    let first_key = JobKey::from_job(first_new.job());
+    let first_started =
+        f.db.journal()
+            .unwrap()
+            .begin_migrated_receive(&first_key, first_new.revision(), &f.next, &f.condition)
+            .unwrap();
+    let first_checkpoint =
+        f.db.journal()
+            .unwrap()
+            .record_prefix(
+                &first_key,
+                first_started.revision(),
+                1,
+                Sha256::digest(&data[..1]).into(),
+                f.next.digest(),
+                f.next.grant().binding.clone(),
+            )
+            .unwrap();
+    assert_eq!(
+        first_checkpoint
+            .retained_stage()
+            .unwrap()
+            .checkpoint()
+            .unwrap()
+            .bytes(),
+        1
+    );
+
+    let first_owner = first_new.owner();
+    let path = f.path.clone();
+    drop(f.db);
+    f.db = OwnerFence::acquire(&path)
+        .unwrap()
+        .open_connection()
+        .unwrap();
+    f.db.journal()
+        .unwrap()
+        .recover_stopped_owner(first_owner)
+        .unwrap();
+    let selected = f.db.journal().unwrap().get(&first_key).unwrap().unwrap();
+    let (second_next, second_condition) =
+        f.fresh_next(&selected, data, "metadata-migration-second");
+    let (second_old, second_new) =
+        f.db.journal()
+            .unwrap()
+            .migrate_retained_reference(
+                &first_key,
+                selected.revision(),
+                &second_next,
+                &second_condition,
+                second_next.grant().issued_at_ms,
+            )
+            .unwrap();
+    let second_key = JobKey::from_job(second_new.job());
+    assert!(second_old.is_migrated_origin());
+    assert!(second_new.migration_origin().is_some());
+
+    // The query-only historical observer must retain the same reciprocal check.
+    let view = crate::fleet::journal::Journal::local_target_history(
+        &mut f.db.connection,
+        &f.db.fence,
+        &second_key,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(view.job_digest(), second_new.job().digest().unwrap());
+    assert!(view.receipt().is_none());
+    // Each read rechecks the live edge and every compact historical pointer.
+    assert!(f.db.journal().unwrap().get(&first_key).unwrap().is_some());
+    assert!(f.db.journal().unwrap().get(&second_key).unwrap().is_some());
+    assert!(
+        f.db.journal()
+            .unwrap()
+            .get(&JobKey::from_job(first_old.job()))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.db.journal()
+            .unwrap()
+            .recover_retained_job(
+                &JobKey::from_job(first_old.job()),
+                first_old.owner(),
+                first_old.revision(),
+            )
+            .is_err()
+    );
+
+    f.db.connection
+        .execute(
+            "DELETE FROM ferroc_fleet_jobs_v1 WHERE k=?1",
+            [JobKey::from_job(first_old.job()).id()],
+        )
+        .unwrap();
+    assert!(f.db.journal().unwrap().get(&first_key).is_err());
+    assert!(
+        crate::fleet::journal::Journal::local_target_history(
+            &mut f.db.connection,
+            &f.db.fence,
+            &second_key
+        )
+        .is_err()
+    );
+    assert!(f.db.connection.is_autocommit());
 }
 #[test]
 fn zero_byte_debt_keeps_one_slot() {

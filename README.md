@@ -47,6 +47,8 @@ cargo build --locked --release
 
 需要把 GUI 接入已有 fleet 批准配置时，以 `--features gui,fleet-core` 构建，启动时增加 `--relay <URL> --home <已配对目录> --fleet-setup <本机v2批准文件>`。`transfer.mcp:true` 才在同一个本机 HTTP MCP 暴露四个传输工具；状态行显示本机任务观察计数。配置不从 relay 导入，停止后再启动才装载新配置。详见 [GUI fleet 接线与验证边界](docs/verification/gui-fleet-peer.md)。
 
+GUI 另支持显式历史查询模式：本机 source 历史配置须同时启用 `history.mcp:true`、v2 结果接受和既有的有界 retry 计划，才在同一本机 HTTP MCP 增加 `transfer_reconcile`（`start` / `get` / `cancel`，只能选择本机配置的首个 requestId）。加载和读取不启动查询连接；`start` 才发起新的认证历史查询。结果仍保留原 DATA ACK 为 `unknown`。该模式不开放四个 DATA 工具，普通 CLI agent 会在联网前拒绝此 MCP 配置。当前双平台定向与 GUI 服务子进程边界见[显式历史查询记录](docs/verification/fleet-history-mcp-action.md)；它不代表人工 GUI、公网两机 TLS 或跨进程 spent 资格。
+
 
 ```powershell
 cargo build --locked --release --features gui --bin ferroc-gui

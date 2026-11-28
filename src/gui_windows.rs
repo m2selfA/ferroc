@@ -58,6 +58,8 @@ struct Inputs {
     relay: Signal<String>,
     proxy: Signal<String>,
     direct: Signal<bool>,
+    #[cfg(feature = "fleet-core")]
+    approval_file: Signal<String>,
 }
 fn start(control: &GuiControl, input: Inputs, defaults: &GuiOptions) -> Result<()> {
     let mut options = defaults.clone();
@@ -151,6 +153,8 @@ struct View {
     relay_status: Signal<String>,
     start_text: Signal<String>,
     pause_text: Signal<String>,
+    #[cfg(feature = "fleet-core")]
+    fleet_approval: Signal<String>,
 }
 
 fn main_window(view: View) -> WindowRequest {
@@ -174,6 +178,111 @@ fn main_window(view: View) -> WindowRequest {
         .content(move || build_ui(view))
 }
 
+#[cfg(feature = "fleet-core")]
+fn fleet_approval_text(snapshot: &GuiSnapshot) -> String {
+    let mut text = snapshot.fleet_approval_notice.clone();
+    if let Some(view) = &snapshot.fleet_approval {
+        let s = &view.summary;
+        let role = match s.role {
+            ferroc::fleet::setup_config::RoleFile::Source => "源端",
+            ferroc::fleet::setup_config::RoleFile::Target => "目标端",
+        };
+        let state = match view.phase {
+            ferroc::gui_service::FleetApprovalPhase::Ready => "待本机确认",
+            ferroc::gui_service::FleetApprovalPhase::Activating => "等待会话激活",
+            ferroc::gui_service::FleetApprovalPhase::SourceSelectable => "源端已可选",
+            ferroc::gui_service::FleetApprovalPhase::TargetArmed => "目标端已武装",
+            ferroc::gui_service::FleetApprovalPhase::Expired => "审阅已过期",
+            ferroc::gui_service::FleetApprovalPhase::Rejected => "已拒绝",
+            ferroc::gui_service::FleetApprovalPhase::Unknown => "结果未确认",
+        };
+        text = format!(
+            "审阅：{}（最多60秒）\n状态：{state} · 本机角色：{role} · 作业ID：{}\n设备：{} → {}\n源路径：{:?}\n目标路径：{:?}\n内容：{} B · {}\nSHA-256：{}\n目标前像SHA-256：{}\n授权失效时间Unix-ms：{}\n作业指纹：{}\n本机时钟容差：±{} ms\n{}",
+            view.review_id,
+            s.round_id,
+            s.source_device_id,
+            s.target_device_id,
+            s.source_path,
+            s.destination_path,
+            s.bytes_total,
+            if s.overwrite {
+                "覆盖现有文件（须匹配前像）"
+            } else {
+                "仅创建，不覆盖"
+            },
+            s.sha256,
+            s.pre_image_sha256.as_deref().unwrap_or("无（no-clobber）"),
+            s.expires_at_ms,
+            s.grant_digest,
+            s.clock_uncertainty_ms,
+            text
+        );
+    }
+    text
+}
+#[cfg(feature = "fleet-core")]
+fn fleet_approval_card(
+    control: &GuiControl,
+    path: Signal<String>,
+    summary: Signal<String>,
+) -> Element {
+    let review = control.clone();
+    let confirm = control.clone();
+    let enabled = control.clone();
+    Element::col()
+        .width_match()
+        .padding(16)
+        .spacing(7)
+        .bg(Color::WHITE)
+        .corner(12.0)
+        .child(label("本机作业审批 · 对端仍需独立批准"))
+        .child(
+            Element::text_input(path, "作业描述 JSON 的绝对本机路径")
+                .width_match()
+                .height(34),
+        )
+        .child(
+            Element::text_input(summary, "先审阅作业文件，再明确批准本机角色。")
+                .multiline()
+                .wrap(true)
+                .read_only()
+                .width_match()
+                .height(170)
+                .font_size(11.0),
+        )
+        .child(
+            Element::row()
+                .width_match()
+                .spacing(10)
+                .child(
+                    Element::button("审阅作业文件")
+                        .height(34)
+                        .on_click(move |ctx| {
+                            if let Err(e) = review.review_fleet_job(PathBuf::from(path.get())) {
+                                ctx.toast(e.to_string());
+                            }
+                        }),
+                )
+                .child(
+                    Element::button("批准本机角色")
+                        .height(34)
+                        .enabled_when(move || {
+                            enabled.snapshot().fleet_approval.as_ref().is_some_and(|v| {
+                                v.phase == ferroc::gui_service::FleetApprovalPhase::Ready
+                            })
+                        })
+                        .on_click(move |ctx| {
+                            if let Some(v) = confirm.snapshot().fleet_approval
+                                && v.phase == ferroc::gui_service::FleetApprovalPhase::Ready
+                                && let Err(e) = confirm.confirm_fleet_job(v.review_id)
+                            {
+                                ctx.toast(e.to_string());
+                            }
+                        }),
+                ),
+        )
+}
+
 fn build_ui(view: View) -> Element {
     let View {
         control,
@@ -186,6 +295,8 @@ fn build_ui(view: View) -> Element {
         relay_status,
         start_text,
         pause_text,
+        #[cfg(feature = "fleet-core")]
+        fleet_approval,
     } = view;
     let title = Element::row()
         .height(40)
@@ -375,30 +486,40 @@ fn build_ui(view: View) -> Element {
         .bg(Color::hex(BG))
         .child(hero)
         .child(endpoint_card)
-        .child(settings)
-        .child(
-            Element::col()
-                .width_match()
-                .spacing(3)
-                .child(
-                    Element::label_signal(network)
-                        .font_size(11.0)
-                        .fg(Color::hex(MUTED))
-                        .width_match(),
-                )
-                .child(
-                    Element::label_signal(relay_status)
-                        .font_size(12.0)
-                        .fg(Color::hex(FG))
-                        .width_match(),
-                )
-                .child(
-                    Element::label_signal(detail)
-                        .font_size(11.0)
-                        .fg(Color::hex(MUTED))
-                        .width_match(),
-                ),
-        );
+        .child(settings);
+    #[cfg(feature = "fleet-core")]
+    let content = if defaults.fleet_setup.is_some() {
+        content.child(fleet_approval_card(
+            &control,
+            input.approval_file,
+            fleet_approval,
+        ))
+    } else {
+        content
+    };
+    let content = content.child(
+        Element::col()
+            .width_match()
+            .spacing(3)
+            .child(
+                Element::label_signal(network)
+                    .font_size(11.0)
+                    .fg(Color::hex(MUTED))
+                    .width_match(),
+            )
+            .child(
+                Element::label_signal(relay_status)
+                    .font_size(12.0)
+                    .fg(Color::hex(FG))
+                    .width_match(),
+            )
+            .child(
+                Element::label_signal(detail)
+                    .font_size(11.0)
+                    .fg(Color::hex(MUTED))
+                    .width_match(),
+            ),
+    );
     let body = Element::col()
         .fill()
         .bg(Color::hex(BG))
@@ -447,6 +568,8 @@ pub fn run() -> Result<()> {
         relay: signal(args.relay.unwrap_or_default()),
         proxy: signal(args.proxy.unwrap_or_default()),
         direct: signal(args.no_proxy),
+        #[cfg(feature = "fleet-core")]
+        approval_file: signal(String::new()),
     };
     let heading = signal(String::from("HTTP MCP · 未启动"));
     let endpoint = signal(String::from("启动后显示本机地址"));
@@ -470,6 +593,8 @@ pub fn run() -> Result<()> {
         relay_status,
         start_text,
         pause_text,
+        #[cfg(feature = "fleet-core")]
+        fleet_approval: signal("尚未审阅或批准本机作业。".into()),
     };
     // Keep the status/exit pump on WindUI's resident application host, never on
     // a hidden primary window whose WM_PAINT is suppressed by Windows.
@@ -532,6 +657,8 @@ pub fn run() -> Result<()> {
             let _ = show.send(());
         });
     let tray_handle = app.tray_handle();
+    #[cfg(feature = "fleet-core")]
+    let approval_text = view.fleet_approval;
     let mut previous: Option<GuiSnapshot> = None;
     let mut bootstrap = args.start && args.screenshot.is_none();
     let c = control.clone();
@@ -568,6 +695,8 @@ pub fn run() -> Result<()> {
             };
             relay_status.set(relay_text);
             detail.set(snapshot.detail.clone());
+            #[cfg(feature = "fleet-core")]
+            approval_text.set(fleet_approval_text(&snapshot));
             start_text.set(
                 if snapshot.has_runtime {
                     "停止 Agent"

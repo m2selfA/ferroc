@@ -1,8 +1,377 @@
 use super::*;
 #[path = "checkpoint_extra_tests.rs"]
 mod extra;
+#[path = "recovery_proposal_tests.rs"]
+mod next_proposal_tests;
 use crate::fleet::fence::OwnerFence;
 use std::sync::Arc;
+
+struct RecoveryDraftFixture {
+    _temp: tempfile::TempDir,
+    path: PathBuf,
+    root: PathBuf,
+    key: JobKey,
+    owner: Uuid,
+    revision: u64,
+    checkpoint: crate::fleet::journal::PrefixCheckpoint,
+    stage: PathBuf,
+}
+fn recovery_draft_fixture(data: &[u8], prefix: usize) -> RecoveryDraftFixture {
+    let (temp, path, runtime) = fixture();
+    let host = runtime
+        .open_fleet_host(&path, InventoryLimits::default())
+        .unwrap();
+    let (mut source, mut recv) = open(&host, &path, data);
+    recv.enable_retained_checkpoints().unwrap();
+    if prefix > 0 {
+        recv.write_record(&source.seal_data(0, &data[..prefix]).unwrap())
+            .unwrap();
+    }
+    let checkpoint = recv.capture_retained_checkpoint().unwrap();
+    if prefix < data.len() {
+        recv.write_record(&source.seal_data(prefix as u64, &data[prefix..]).unwrap())
+            .unwrap();
+    }
+    let owner = recv.snapshot().owner();
+    let key = JobKey::from_job(recv.snapshot().job());
+    let stage = recv.snapshot().stage().unwrap().path().to_owned();
+    drop(recv);
+    host.close().unwrap();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let revision = sql
+        .query_row("SELECT revision FROM ferroc_fleet_jobs_v1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    RecoveryDraftFixture {
+        _temp: temp,
+        root: path.parent().unwrap().to_owned(),
+        path,
+        key,
+        owner,
+        revision,
+        checkpoint,
+        stage,
+    }
+}
+fn recovery_draft_body(path: &Path) -> String {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("SELECT body FROM ferroc_fleet_jobs_v1", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+#[test]
+fn draft_unrecovered_prefix_is_readonly_with_tail_and_sql_writer() {
+    let f = recovery_draft_fixture(b"abcdefgh", 3);
+    let policy = Policy::new(vec![f.root.clone()], false).unwrap();
+    let before = recovery_draft_body(&f.path);
+    let bytes = std::fs::read(&f.stage).unwrap();
+    let mut db = OwnerFence::acquire(&f.path)
+        .unwrap()
+        .open_connection()
+        .unwrap();
+    assert!(
+        db.inspect_retained_checkpoint(&f.key, &policy, Arc::default(), 8)
+            .is_err()
+    );
+    db.connection
+        .busy_timeout(Duration::from_millis(1357))
+        .unwrap();
+    let writer = rusqlite::Connection::open(&f.path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let draft = db
+        .observe_recovery_draft(&f.key, &policy, Arc::default(), 8, f.owner, f.revision)
+        .unwrap();
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(draft.checkpoint(), &f.checkpoint);
+    assert_eq!(draft.observed_owner(), f.owner);
+    assert_eq!(draft.observed_revision(), f.revision);
+    assert_eq!(draft.retained_length(), 8);
+    assert_eq!(draft.old_job().bytes_total, 8);
+    assert_eq!(
+        db.connection
+            .query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1357
+    );
+    assert_eq!(recovery_draft_body(&f.path), before);
+    assert_eq!(std::fs::read(&f.stage).unwrap(), bytes);
+    assert_eq!(schema(&f.path), 12);
+    assert!(
+        db.inspect_retained_checkpoint(&f.key, &policy, Arc::default(), 8)
+            .is_err()
+    );
+}
+#[test]
+fn draft_wrong_selectors_and_budget_leave_entire_row_and_stage() {
+    let f = recovery_draft_fixture(b"abcdefgh", 3);
+    let policy = Policy::new(vec![f.root.clone()], false).unwrap();
+    let before = recovery_draft_body(&f.path);
+    let bytes = std::fs::read(&f.stage).unwrap();
+    let mut db = OwnerFence::acquire(&f.path)
+        .unwrap()
+        .open_connection()
+        .unwrap();
+    for (owner, revision, budget) in [
+        (Uuid::nil(), f.revision, 8),
+        (Uuid::new_v4(), f.revision, 8),
+        (f.owner, f.revision + 1, 8),
+        (f.owner, 0, 8),
+        (f.owner, f.revision, 2),
+        (f.owner, f.revision, (1u64 << 30) + 1),
+    ] {
+        assert!(
+            db.observe_recovery_draft(&f.key, &policy, Arc::default(), budget, owner, revision)
+                .is_err()
+        );
+        assert_eq!(recovery_draft_body(&f.path), before);
+        assert_eq!(std::fs::read(&f.stage).unwrap(), bytes);
+    }
+}
+#[test]
+fn draft_prefix_rewrite_and_named_substitute_refuse_without_row_write() {
+    let f = recovery_draft_fixture(b"abcdefgh", 3);
+    let policy = Policy::new(vec![f.root.clone()], false).unwrap();
+    let before = recovery_draft_body(&f.path);
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&f.stage)
+            .unwrap();
+        file.write_all(b"xyz").unwrap();
+    }
+    let mut db = OwnerFence::acquire(&f.path)
+        .unwrap()
+        .open_connection()
+        .unwrap();
+    assert!(
+        db.observe_recovery_draft(&f.key, &policy, Arc::default(), 8, f.owner, f.revision)
+            .is_err()
+    );
+    assert_eq!(recovery_draft_body(&f.path), before);
+    std::fs::rename(&f.stage, f.stage.with_extension("held-original")).unwrap();
+    let mut substitute = crate::fleet::identity::new_stage_private(&f.stage).unwrap();
+    substitute.write_all(b"abcdefgh").unwrap();
+    drop(substitute);
+    assert!(
+        db.observe_recovery_draft(&f.key, &policy, Arc::default(), 8, f.owner, f.revision)
+            .is_err()
+    );
+    assert_eq!(recovery_draft_body(&f.path), before);
+    assert_eq!(std::fs::read(&f.stage).unwrap(), b"abcdefgh");
+}
+#[test]
+fn draft_zero_prefix_retains_zero_byte_slot_and_current_owner_is_not_old_owner() {
+    let f = recovery_draft_fixture(b"", 0);
+    let policy = Policy::new(vec![f.root.clone()], false).unwrap();
+    let before = recovery_draft_body(&f.path);
+    let mut db = OwnerFence::acquire(&f.path)
+        .unwrap()
+        .open_connection()
+        .unwrap();
+    let draft = db
+        .observe_recovery_draft(&f.key, &policy, Arc::default(), 0, f.owner, f.revision)
+        .unwrap();
+    assert_eq!(draft.checkpoint().bytes(), 0);
+    assert_eq!(draft.retained_length(), 0);
+    assert_eq!(recovery_draft_body(&f.path), before);
+    db.journal()
+        .unwrap()
+        .recover_stopped_owner(f.owner)
+        .unwrap();
+    let now = db.journal().unwrap().get(&f.key).unwrap().unwrap();
+    let recovered = serde_json::to_string(&now).unwrap();
+    assert!(
+        db.observe_recovery_draft(
+            &f.key,
+            &policy,
+            Arc::default(),
+            0,
+            now.owner(),
+            now.revision()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        serde_json::to_string(&db.journal().unwrap().get(&f.key).unwrap().unwrap()).unwrap(),
+        recovered
+    );
+    assert_eq!(now.stage().unwrap().reserved_bytes(), 0);
+    assert!(now.stage().is_some() && now.receipt().is_none());
+}
+#[test]
+fn draft_inventory_cli_reads_without_takeover_even_when_transfers_disabled() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        inventory: crate::fleet::inventory_cli::InventoryArgs,
+    }
+    let f = recovery_draft_fixture(b"abcdefgh", 3);
+    let before = recovery_draft_body(&f.path);
+    let bytes = std::fs::read(&f.stage).unwrap();
+    let row: serde_json::Value = serde_json::from_str(&before).unwrap();
+    let digest = serde_json::from_value::<crate::fleet::journal::Snapshot>(row)
+        .unwrap()
+        .job()
+        .digest()
+        .unwrap();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let mut policy = Policy::new(vec![f.root.clone()], false).unwrap();
+    policy.allow_transfers = false;
+    let runtime = crate::runtime::Runtime::new(policy);
+    let invoke = |revision: u64, declared_root: &Path| {
+        let parsed = Cli::try_parse_from([
+            "inventory",
+            "--db",
+            f.path.to_str().unwrap(),
+            "--root",
+            declared_root.to_str().unwrap(),
+            "--recovery-draft",
+            &hex,
+            "--expected-owner",
+            &f.owner.to_string(),
+            "--expected-revision",
+            &revision.to_string(),
+            "--max-prefix-bytes",
+            "8",
+        ])
+        .unwrap();
+        crate::fleet::inventory_cli::run(&runtime, parsed.inventory)
+    };
+    assert!(invoke(f.revision + 1, &f.root).is_err());
+    let other = f.root.join("unrelated-root");
+    crate::fleet::identity::make_directory(&other).unwrap();
+    let error = invoke(f.revision, &other).unwrap_err();
+    assert!(format!("{error:#}").contains("outside allowed directories"));
+    assert_eq!(recovery_draft_body(&f.path), before);
+    let value = invoke(f.revision, &f.root).unwrap();
+    let historical: crate::fleet::journal::Snapshot = serde_json::from_str(&before).unwrap();
+    for refusal in [
+        crate::fleet::allocation::parent(&runtime.policy, &historical).unwrap_err(),
+        crate::fleet::allocation::published_parent(&runtime.policy, &historical).unwrap_err(),
+    ] {
+        assert!(format!("{refusal:#}").contains("transfers disabled by local policy"));
+    }
+    assert_eq!(value["authority"], false);
+    assert_eq!(value["recordedBytes"], 8);
+    assert_eq!(value["recordedSlots"], 1);
+    assert_eq!(value["recoveryDraft"]["authority"], false);
+    assert_eq!(value["recoveryDraft"]["snapshot"], false);
+    assert_eq!(value["recoveryDraft"]["processStoppedAuthority"], false);
+    assert_eq!(value["recoveryDraft"]["newGrantIssued"], false);
+    assert_eq!(value["recoveryDraft"]["sourceLineageChecked"], false);
+    assert_eq!(
+        value["recoveryDraft"]["observation"]["observedOwner"],
+        f.owner.to_string()
+    );
+    assert_eq!(
+        value["recoveryDraft"]["observation"]["observedRevision"],
+        f.revision
+    );
+    assert_eq!(recovery_draft_body(&f.path), before);
+    assert_eq!(std::fs::read(&f.stage).unwrap(), bytes);
+    assert!(!f.root.join("target.bin").exists());
+}
+
+#[test]
+fn draft_without_retained_opt_in_or_with_seal_or_anonymous_stage_refuses() {
+    let (_t, p, runtime) = fixture();
+    let host = runtime
+        .open_fleet_host(&p, InventoryLimits::default())
+        .unwrap();
+    let (_, recv) = open(&host, &p, b"abc");
+    let key = JobKey::from_job(recv.snapshot().job());
+    drop(recv);
+    host.close().unwrap();
+    let before = recovery_draft_body(&p);
+    let row: crate::fleet::journal::Snapshot = serde_json::from_str(&before).unwrap();
+    let mut db = OwnerFence::acquire(&p).unwrap().open_connection().unwrap();
+    assert!(
+        db.observe_recovery_draft(
+            &key,
+            &runtime.policy,
+            Arc::default(),
+            3,
+            row.owner(),
+            row.revision()
+        )
+        .is_err()
+    );
+    assert_eq!(recovery_draft_body(&p), before);
+    drop(db);
+
+    let (_t, p, runtime) = fixture();
+    let host = runtime
+        .open_fleet_host(&p, InventoryLimits::default())
+        .unwrap();
+    let (mut source, mut recv) = open(&host, &p, b"abc");
+    recv.enable_retained_checkpoints().unwrap();
+    recv.write_record(&source.seal_data(0, b"abc").unwrap())
+        .unwrap();
+    recv.capture_retained_checkpoint().unwrap();
+    let key = JobKey::from_job(recv.snapshot().job());
+    let finish = source
+        .seal_control(crate::fleet::control::ControlBody::Finish(
+            crate::fleet::control::Finish {
+                size: 3,
+                sha256: Sha256::digest(b"abc").into(),
+            },
+        ))
+        .unwrap();
+    let sealed = recv.seal_finish(&finish).unwrap();
+    drop(sealed);
+    host.close().unwrap();
+    let before = recovery_draft_body(&p);
+    let row: crate::fleet::journal::Snapshot = serde_json::from_str(&before).unwrap();
+    let mut db = OwnerFence::acquire(&p).unwrap().open_connection().unwrap();
+    assert!(
+        db.observe_recovery_draft(
+            &key,
+            &runtime.policy,
+            Arc::default(),
+            3,
+            row.owner(),
+            row.revision()
+        )
+        .is_err()
+    );
+    assert_eq!(recovery_draft_body(&p), before);
+    drop(db);
+
+    #[cfg(target_os = "linux")]
+    {
+        let (_t, p, runtime) = fixture();
+        let host = runtime
+            .open_fleet_host(&p, InventoryLimits::default())
+            .unwrap();
+        host.resume().unwrap();
+        let (_, target) = Offer::new(&p, b"abc", 0).pair();
+        let recv = host.admit_linux_anonymous_receiver(target).unwrap();
+        let key = JobKey::from_job(recv.snapshot().job());
+        drop(recv);
+        host.close().unwrap();
+        let before = recovery_draft_body(&p);
+        let row: crate::fleet::journal::Snapshot = serde_json::from_str(&before).unwrap();
+        let mut db = OwnerFence::acquire(&p).unwrap().open_connection().unwrap();
+        assert!(
+            db.observe_recovery_draft(
+                &key,
+                &runtime.policy,
+                Arc::default(),
+                3,
+                row.owner(),
+                row.revision()
+            )
+            .is_err()
+        );
+        assert_eq!(recovery_draft_body(&p), before);
+        assert_eq!(row.stage().unwrap().reserved_bytes(), 3);
+        assert!(row.receipt().is_none());
+    }
+}
 
 #[test]
 fn explicit_pre_data_mode_persists_partial_prefix_and_survives_owner_stop_read_only() {

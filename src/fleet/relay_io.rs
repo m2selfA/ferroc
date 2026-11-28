@@ -507,7 +507,7 @@ pub async fn run_target_with_renewal<P: RenewalProvider>(
 /// Explicit stock target opt-in: actual same-gate sync/readback checkpoints.
 /// Ordinary pump calls keep their original behavior. No counts become coverage.
 #[cfg(any(windows, target_os = "linux"))]
-pub(crate) async fn run_target_with_checkpoints(
+pub(crate) async fn run_resumed_target_with_checkpoints(
     receiver: super::host::receiver::HostReceiver<'_, '_>,
     link: FleetLink,
     interval: u64,
@@ -557,15 +557,26 @@ async fn run_target_inner<P: RenewalProvider>(
     // Derive mode only from the admitted live owner, including Some(0).
     // No peer/caller flag can turn a fresh receiver into recovery.
     let resumed = receiver.resumed_prefix().is_some();
-    let mut last_checkpoint = 0;
     if let Some(interval) = checkpoint_interval {
         ensure!(
-            !resumed && (65536..=1u64 << 30).contains(&interval),
-            "invalid fresh checkpoint pump mode"
+            (65536..=1u64 << 30).contains(&interval),
+            "invalid checkpoint interval"
         );
-        receiver.enable_retained_checkpoints()?;
-        let checkpoint = receiver.capture_retained_checkpoint()?;
-        log_checkpoint(&receiver, &checkpoint);
+        if resumed {
+            ensure!(
+                receiver
+                    .snapshot()
+                    .retained_stage()
+                    .and_then(|state| state.checkpoint())
+                    .is_some(),
+                "resumed checkpoint pump needs a persisted new-job checkpoint"
+            );
+        } else {
+            receiver.enable_retained_checkpoints()?;
+            let checkpoint = receiver.capture_retained_checkpoint()?;
+            log_checkpoint(&receiver, &checkpoint);
+        }
+        receiver.enable_checkpoint_interval(interval)?;
     }
     let ready = if resumed {
         receiver.resume_ready_record(8)?
@@ -582,17 +593,6 @@ async fn run_target_inner<P: RenewalProvider>(
         match kind {
             Kind::Data => {
                 receiver.write_record(&frame)?;
-                if let Some(interval) = checkpoint_interval
-                    && receiver
-                        .snapshot()
-                        .received()
-                        .saturating_sub(last_checkpoint)
-                        >= interval
-                {
-                    let checkpoint = receiver.capture_retained_checkpoint()?;
-                    last_checkpoint = checkpoint.bytes();
-                    log_checkpoint(&receiver, &checkpoint);
-                }
                 let ack = if resumed {
                     receiver.resume_ack_record()?
                 } else {

@@ -32,6 +32,12 @@ impl JobKey {
             file: job.file_id,
         }
     }
+    pub fn transfer_id(&self) -> Uuid {
+        self.transfer
+    }
+    pub fn file_id(&self) -> Uuid {
+        self.file
+    }
     pub(super) fn id(&self) -> String {
         format!("{}:{}:{}", self.fleet, self.transfer, self.file)
     }
@@ -218,6 +224,74 @@ pub struct Snapshot {
     settlement_binding: Option<super::protocol::Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retained: Option<Box<RetainedStageState>>,
+}
+
+/// A bounded, fence-gated observation of one target journal row.
+///
+/// This is deliberately smaller than Snapshot: it carries no stage path, owner,
+/// revision, lease, or filesystem handle. The receipt is historical local target
+/// evidence. It is not a source task record, a COMMIT_ACK delivery result, a
+/// remote filesystem query, or permission to reopen/reconcile the target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocalTargetHistory {
+    job_key: JobKey,
+    job_digest: [u8; 32],
+    phase: Phase,
+    target_settled_locally: bool,
+    receipt: Option<Receipt>,
+    remote_ack_delivery: RemoteAckDelivery,
+}
+
+/// The local journal has no evidence about whether a source received its final
+/// ACK. Keeping this as an explicit value prevents local settlement from being
+/// mistaken for successful remote delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteAckDelivery {
+    Unknown,
+}
+
+impl LocalTargetHistory {
+    pub fn job_key(&self) -> &JobKey {
+        &self.job_key
+    }
+
+    pub fn job_digest(&self) -> [u8; 32] {
+        self.job_digest
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn target_settled_locally(&self) -> bool {
+        self.target_settled_locally
+    }
+
+    pub fn receipt(&self) -> Option<&Receipt> {
+        self.receipt.as_ref()
+    }
+
+    pub fn remote_ack_delivery(&self) -> RemoteAckDelivery {
+        self.remote_ack_delivery
+    }
+
+    fn from_snapshot(key: &JobKey, snapshot: &Snapshot) -> Result<Self> {
+        ensure!(
+            JobKey::from_job(snapshot.job()) == *key,
+            "local history key does not match journal row"
+        );
+        let receipt = snapshot.receipt().cloned();
+        Ok(Self {
+            job_key: key.clone(),
+            job_digest: snapshot.job().digest()?,
+            phase: snapshot.phase(),
+            target_settled_locally: receipt.is_some(),
+            receipt,
+            remote_ack_delivery: RemoteAckDelivery::Unknown,
+        })
+    }
 }
 #[path = "checkpoint_journal.rs"]
 mod checkpoint;
@@ -771,6 +845,28 @@ impl<'c> Journal<'c> {
     pub fn get(&self, key: &JobKey) -> Result<Option<Snapshot>> {
         self.check_owner()?;
         Self::load(self.connection, key)
+    }
+    /// Observe one existing row without write admission or schema initialization.
+    /// A single read transaction also binds reciprocal migration rows to the
+    /// same database snapshot. The caller retains the actual native fence.
+    pub(super) fn local_target_history(
+        connection: &mut Connection,
+        fence: &super::fence::FenceDomain,
+        key: &JobKey,
+    ) -> Result<Option<LocalTargetHistory>> {
+        {
+            let _existing = Journal::existing_fenced(connection, fence)?;
+        }
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let history = Self::load(&tx, key)?
+            .map(|snapshot| {
+                migration::MigrationLink::check_observed_chain(&tx, &snapshot)?;
+                LocalTargetHistory::from_snapshot(key, &snapshot)
+            })
+            .transpose()?;
+        tx.commit()?;
+        fence.check_connection(connection)?;
+        Ok(history)
     }
     /// Read-only listing of every persisted row. Grants no admission, release or
     /// publication authority; the caller still owns fence/domain verification.

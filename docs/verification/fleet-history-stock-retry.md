@@ -1,0 +1,43 @@
+# Stock CLI bounded history retry — #129
+
+Updated: 2026-11-25.
+
+## Implementation
+
+The stock `agent --fleet-setup <FILE>` path now accepts a separate local `history.retry` plan. It requires explicit v2 result acceptance (`consumptionProof: true`), two or three unique non-nil `requestIds`, the configured `history.requestId` first, and `budgetMs` in 1..=90000. `--once` and a retry plan are incompatible and are refused before a TCP connection. History-only configuration continues to reject a lease authority, DATA routes and transfer configuration.
+
+Each attempt uses `run_history_v2_with_retry_until` to create a fresh Runtime, query scope, current local approval and backend. Source opens the existing local source journal; target approves the existing local history object. The original job, role, approved endpoint and identity binding must remain the same. Relay messages do not supply approval, time or a new job. Only an unexpected EOF/reset/aborted/broken-pipe after a negotiated welcome permits a successor. Ordinary Close, TLS, authentication, protocol, approval, history/report/database errors and budget expiry remain terminal. There is no retry backoff service, lease revival, DATA resume or new endpoint.
+
+The stop receiver handles both a signal and channel closure. It stops admission, signals the active session, awaits its cleanup, then waits for the attempt Runtime to drain. Stock Ctrl+C forwards that stop and awaits the retry future. The pinned main future is scoped inside the result block, so ordinary cancellation releases that future before the outer Runtime shutdown. The budget initiates stopping; existing blocking I/O and cleanup can extend return latency. Cancellation does not undo a report already persisted or a prior target settlement.
+
+## Current canonical source and gates
+
+Seven Rust files changed from the completed #128 source: `setup_config.rs`, `setup_config_tests.rs`, `setup_relay_tests.rs`, `history_retry.rs`, `main.rs`, `relay.rs` and `transport.rs`. The canonical 220-input Rust/Cargo manifest is `1c4014d2892a8af08969d441829b16bf8da91121b62f660bcf9c2dd2d42b6ae1`. The contextual patch was checked against all original 220 hashes, applied, and all new hashes read back. Source originals and the patch are under `artifacts/3dv0-main-development/history-stock-retry-v1`; the canonical gate root is `artifacts/3dv0-main-development/history-stock-retry-canonical-v1`.
+
+Canonical directed verification passed on this exact manifest: config 23/0, actual stock retry 1/0, actual Unix SIGINT 1/0, expired-job history 1/0, ordinary expired-setup refusal 1/0, fmt/diff, fleet check, CLI build and strict all-feature/all-target Clippy. All four MSVC build commands passed; independent Cargo-to-package readback bound 20 PE artifacts to this source. Package SHA-256 is `71726a878e4cf30fbfa70c9c2aae88e8d4debb29cb0e024db97181f460fc18ff`. Four separate Windows native screens passed naturally: original active WSS, aborted TCP prelude, stock retry and caller-owned stop. Each has original-HANDLE image/path/hash/creation-time proof. These screens are not added to full-matrix totals. The canonical Linux full matrix passed: 17 targets, 1152/0/27 ignored (library 1090/0/26), docs 7+99, separate default gate 1/0, CI 13 and six Node/OpenSSL oracles. The source/image/log auditor passed one positive and 17 counterfactual refusals. Windows #127 v3 full execution also passed this exact source: 17 targets 1252/0/41 ignored, library 1189/0/39, and a separate default gate 1/0. Independent original-HANDLE/member/cleanup audit passed one positive and 32 refusals, and its 526 returned originals replayed successfully on 3dv0. See `windows-history-retry-full.md`; selected screens are not added to full totals. No full qualification is inherited from a candidate or #128.
+
+## Closed Linux originals and independent return audit
+
+The original full runner was not restarted when the Fabric observation reached its 900-second limit. Readback confirmed the same Bash PID 2602793/startTicks 94011201 and library PID 2604380/startTicks 94012398 were still running. A resumed observer later read the original `full.exit` as real `0\n` and the closed acceptance. That was an observation timeout, not a failed Cargo run.
+
+The 592,419,003-byte originals archive has SHA-256 `0935f7952bcfe9c27cc3d2ba2b694d16f370774c857e70fe57e2d98b4da84c7b`. Controller independently checked all 102 archived originals, the 220-source membership and bytes, 18 archived ELF images, exact target membership, live original library image/PID generation, both document-test groups, stock retry/SIGINT evidence and zero matching process residue. Its one positive and 20 refusal controls passed. Return-report SHA-256 is `c8b951c1982f6a81032f8128c6890710c257cca984db895e18e5b85ac1e8b9ee`. The exact report is `controller-return-audit-v1.json` in the canonical evidence root. This closes the implementation and Linux verification scope of #129. The separate current-source Windows #127 full gate subsequently passed; see `windows-history-retry-full.md`.
+
+## Candidate directed evidence
+
+The fourth isolated candidate passed all raw gates: default/fleet checks, strict all-feature/all-target Clippy, CLI build, config 23/0, actual two-CLI retry 1/0, retry/stop group 10/0, existing WSS 1/0, deliberate aborted-TCP-prelude WSS 1/0, and history-query regression 88/0. These are overlapping directed runs, not an additive unique test count. The subsequent canonical source additionally narrows the pinned main future scope; its qualification requires the new canonical gates above.
+
+The actual stock retry loses the first result socket, then independently re-approves both roles. The fixture holds only the successor result long enough to record live v2 negotiation and a changed target generation, then releases it. Both stock processes naturally exit 0. Exactly two source connections occur; the first request has no source report, the second has the sole matching authenticated history report. Target database/file bytes stay unchanged and original DATA ACK delivery remains `Unknown`.
+
+The Unix SIGINT case stops both actual stock CLI children during a held first result. Both exit 1; the source journal fence is reacquired; no source report or successor exists in that specific before-delivery fixture. The native caller-owned stop case separately verifies backend/session/Runtime drain. This is not evidence for physical Windows console Ctrl+C.
+
+Candidate v4 originals, including both actual ELF images, have archive SHA-256 `c28792640211355c8c7c7e7a80f9c6375c4249aab2a4e28e1adc339b9f9e696f`. Failed v1/v2/v3 rounds and their real source/image/log originals remain separate. The v3 failure was a post-completion lookup in the live device table after natural source exit; the subsequent mutex poison was secondary. The corrected fixture collects negotiation while the result is held, and checks relay offline after natural process exit.
+
+## Windows rejection and TLS fixture boundary
+
+Windows #127 v2 remains rejected: its exact #128-source library ran 1182/1/39 ignored, raw exit 101. The test-only first TLS accept observed Windows 10053 `ConnectionAborted`; the relay-result wait then expired. Other test targets/default were not run. The same original PE later passed the exact isolated WSS member naturally, 1/0, with its original process-handle image proof. That control does not complete the rejected full matrix. The fixture certificate is valid from 2020 to 2039. The trigger of the initial Windows abort remains unproven.
+
+The test-only frontend now bounds failed transport preludes to four and connects to Relay only after a completed TLS handshake. Other TLS errors still fail. A deterministic control drops a raw TCP stream before TLS, then runs the real one-session positive and WSS-cut cases. It observes one rejected prelude and one valid TLS session in each case; the source still makes one connection. Source exit before result readiness is now reported directly. This changes no product trust, reconnect rule, protocol or existing result deadline.
+
+## Scope
+
+This historical increment wired stock CLI history retry and stop. Later #133/#134 added explicit GUI local HTTP MCP query orchestration; #139/#145 added source-local persistent request-ID admission for stock CLI/source retry and that HTTP action. See `fleet-history-durable-requests.md` for current source scope and verification. Public two-host HistorySession TLS, global/target-wide replay protection, tagged builds and production deployment remain open under the parent tasks. V2 target acceptance is source-signed acceptance of a history result; it does not prove DATA CommitAck delivery. No commit, push, tag or production replacement was performed.

@@ -1,0 +1,35 @@
+# History CLI diagnostic observer and current native freeze — #138
+
+Integrated on2026-11-25. Exact223 Rust/Cargo manifest: `3d68d292270f303235badeb9bd7e7066d5c3a6a8f3922e2a04713db8295d6e9b`. Only `src/fleet/setup_relay_tests.rs` and the new cfg(test) `src/fleet/history_cli_fixture.rs` changed from e80. Product Rust behavior, wire/permissions, and original readiness deadlines are unchanged. #135's current-source full verification is now satisfied by this new exact source; its older1191/9/40 failure remains rejected and unexplained.
+
+## Change and directly reproduced defect
+
+Stock CLI test children now have stderr consumed immediately at spawn. The observer retains at most64KiB, limits each line to32KiB and each event queue to200, continues draining excess data, and records phase/PID/elapsed/exit/EOF/truncation/read errors. Normal complete output requires EOF and no truncation, overlong-line loss, queued-event loss or read error. The reader and normal forwarding tasks are joined; on assertion unwind a bounded partial snapshot is recorded before owner cleanup, without calling that snapshot a completed drain. Original Child kill_on_drop remains.
+
+A real2MiB stderr child proved a v1 observer defect: the pipe was drained but a64KiB prefix was returned as Ok(Output). The rejection test failed0/1/raw101; original image579b6183...20ee7, source8d3f36bb...050c and log22dce32b...2952e are archived. The corrected contract makes that same case fail closed. Other real controls cover201lines filling the200-event queue and a small exact stderr/nonzero exit7. These controls prove observer behavior, not the cause of the old135Windows timeouts.
+
+Mechanical comparison confirmed all old Duration calls and selected SQL/receipt/file/ACK assertions unchanged. Cleanup after an already-failed readiness deadline cannot convert it to success. No production diagnostics or operational-secret logging were added.
+
+## Exact validation
+
+Linux directed: observer3/0/1(helperignored), realCLI10/0/0 with exact execution/pre-enumeration equality, strict all-feature/all-target Clippy, default compile and fmt0. Windows directed:13/0/1 (observer3, realCLI9, localcommit1), original HANDLE image/creation/exit proof, cleanup0, independent1+14 controls,52 returned originals SHA-equal. Directed groups overlap full tests and are not added to full counts.
+
+Linux full: **17 images1166/0/29**, main library **1104/0/28**, docs **7+99**, independent default **1/0**, CI13 and six crypto oracles0. Source and auxiliary inputs were frozen; MSVC build finished before this full run began. All raw Cargo/tail exits0. The129-original archive contains18 actual ELF images (17 tests+CLI), exact223 sources, auxiliary files, red101 originals and Windows directed evidence. Archive SHA256 `b4d7d79a722b0b2a8abf18c682e621f7484e89f7e3d33a26f9e4008397004f98`. Two independent original audits on3dv0 and controller passed, with1 positive+20 counterfactual controls each.
+
+Windows full: **17 images1266/0/43**, independent default **1/0**; combined1267/0/43 is only a convenience total. Main library **1203/0/41** naturally exited0 in2241.05s under the unchanged2700000ms budget. Separate full/default CLIs and all20 package PEs were verified. Every native process uses originalCreateProcess HANDLE image path/SHA/FILETIME before ResumeThread, followed by original wait/exit evidence.5s read-only process/system CPU counters, handle counts and test-output position remain bound to the same original generation. Original instrument controls (normal0, wrongSHA before resume refusal, timeout124) were reused byte-for-byte, not counted as new product tests.
+
+## Windows parser rejection and evidence-preserving continuation
+
+The first Windows outer runner exited1 **after the library had completed successfully**. Two concurrently writing child processes interleaved summary fragments into `test result: test result: ok...filtered outok...` plus a second complete suffix. The old strict parser left two completed nested contexts open. Actual library raw exit0, all1244 members, root1203/0/41 and21 child summaries remain intact. This is a verification-tool defect, not a failed product test.
+
+A new parser recognizes only that complete, losslessly reconstructible pair: two ok statuses, equal independent counts, nonzero child filter count. Original strict context/member validation remains. Actual raw and separated forms yield identical member sets;2 positive+11 negative controls reject missing statuses, failure substitution, changed counts, absent/truncated summaries and filtered outer roots. Raw logs and packaged old parser are unchanged. New parser SHA256 `248a40d67365050014363f43da12cc9b77e99f9b065206c50ce13b7ba2020059`.
+
+After this verified correction, only the previously unexecuted16 targets and default gate ran, with the same PE/CLI/source and original budgets. The library was **not rerun**. Original outer1 is retained beside continuation0 and all actual native target exits0. Both temporary drive lifecycles and final zero-owned-process checks passed. Independent original audit requires these exact facts;1 positive+38 counterfactual controls passed.586 closed Windows originals, archive `b3f10e5a6ffe2d83c05e76462437fc95b9a0f29dd624e499037ea4504f7415f4`, were transferred and the exact audit replayed on3dv0 with only the output filename adapted. All originals remained unchanged. Main/test package SHA256 `e6814a3fd803c703936993d248b49a96b9497444f24e760d8a948067f4ddebc6`; actual final library image `a8e5cfcff85dd6331292e1a8f22057657ad10e9640b85cddf0a590c38a8f706d`.
+
+## Integration and preserved history
+
+Guarded integration rechecked all223 candidate hashes, all222 canonical before-hashes, both full original audits, old134/136/137 seals (155/265/51 files), original135failed archive, and the existing complete sealed136 e80 recovery archive. The checked two-file patch applied exactly and reverse-patch check passed. Canonical now equals3d68; actual test build paths remain the isolated candidate paths recorded by Cargo, not retrospectively called a canonical-root rebuild.
+
+The old e80 Windows135 full1191/9/40 naturally exited101; its cause remains undetermined. Nine fresh-process controls passed, while the shared group hit its900s diagnostic controller limit/raw124.368/86/40 original files remain independently retained; these are not reclassified by later passes. Predecessor6b75 completed Linux1164/0/29 and Windows1264/0/43+default1 but has the separately reproduced observer-completeness defect. Its106-file closure includes565 nested Windows originals. Initial replay missing-package error and SSH110s observation timeout are preserved; neither rewrites actual product results.
+
+Evidence root: `artifacts/3dv0-main-development/history-cli-diagnostics138-v2`, final ledger `final-v2/acceptance.json`. No commit/push/tag or live service change. This does not prove the old135root cause, optimized full runtime, manual GUI, public two-host HistorySession TLS, durable cross-process spent-state or production qualification. Existing136 optimized binaries keep their original e80 build mapping.

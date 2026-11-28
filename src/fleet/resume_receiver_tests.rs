@@ -374,6 +374,7 @@ fn actual_source_file_suffix_to_actual_target_seal_keeps_debt_not_completion() {
         let mut recv = h
             .admit_retained_receiver(&f.key, old.revision(), target, data.len() as u64)
             .unwrap();
+        recv.enable_checkpoint_interval(4 * 1024 * 1024).unwrap();
         let source_runtime = crate::runtime::Runtime::new(
             crate::config::Policy::new(vec![f.path.parent().unwrap().to_path_buf()], false)
                 .unwrap(),
@@ -384,6 +385,17 @@ fn actual_source_file_suffix_to_actual_target_seal_keeps_debt_not_completion() {
         assert_eq!(source.bytes_encoded(), 0);
         while let Some(frame) = source.next_record().unwrap() {
             recv.write_record(&frame).unwrap();
+        }
+        let live_row = h.get(&key).unwrap().unwrap();
+        let live_checkpoint = live_row
+            .retained_stage()
+            .and_then(|state| state.checkpoint())
+            .expect("recovery writer must retain an initial checkpoint");
+        if data.len() >= prefix + 4 * 1024 * 1024 {
+            assert!(
+                live_checkpoint.bytes() > prefix as u64,
+                "follow-up checkpoint did not advance"
+            );
         }
         assert_eq!(source.bytes_encoded(), (data.len() - prefix) as u64);
         let pending = source.finish().unwrap();

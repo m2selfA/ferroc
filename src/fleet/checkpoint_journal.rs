@@ -15,6 +15,22 @@ pub struct PrefixCheckpoint {
     revision: u64,
 }
 impl PrefixCheckpoint {
+    /// Untrusted LOCAL description validation only. This verifies structure and
+    /// canonical job binding, never the target file, a signature or IO authority.
+    pub(crate) fn validate_description(&self, job: &JobSpec) -> Result<()> {
+        job.validate()?;
+        bound_to_job(&self.binding, job)?;
+        ensure!(
+            self.version == 1
+                && self.revision > 0
+                && self.bytes <= job.bytes_total
+                && self.bytes <= 1u64 << 30
+                && self.job_digest == job.digest()?
+                && (self.bytes != 0 || self.sha256 == <[u8; 32]>::from(Sha256::digest([]))),
+            "checkpoint description/job mismatch"
+        );
+        Ok(())
+    }
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -47,6 +63,8 @@ pub struct RetainedStageState {
     pub(super) checkpoint: Option<PrefixCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) migration: Option<Box<super::migration::MigrationLink>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) migration_history: Vec<super::migration::MigrationHistory>,
 }
 fn same_session(a: &Binding, b: &Binding) -> bool {
     a.fleet_id == b.fleet_id
@@ -117,8 +135,20 @@ impl RetainedStageState {
                 "invalid prefix checkpoint"
             );
         }
+        ensure!(
+            self.migration_history.len() <= super::migration::MAX_MIGRATION_HISTORY,
+            "migration history exceeds bound"
+        );
+        for history in &self.migration_history {
+            history.validate()?;
+        }
         if let Some(link) = &self.migration {
             link.validate(s)?;
+        } else {
+            ensure!(
+                self.migration_history.is_empty(),
+                "migration history has no current link"
+            );
         }
         Ok(())
     }
@@ -137,7 +167,7 @@ impl Journal<'_> {
             ensure!(!a.is_anonymous() && s.owner()==fence.owner && a.original_owner()==fence.owner
                 && a.database_id()==Some(fence.database_id()) && a.database_parent_id()==Some(fence.database_parent_id()?.as_str()),"retained owner/domain mismatch");
             bound_to_job(&binding,s.job())?;
-            let state=RetainedStageState { version:1,owner:fence.owner,allocation:a.id(),file_id:a.file_id().context("retained file id missing")?.into(),parent_id:a.parent_id().into(),binding,enabled_revision:revision.checked_add(1).context("retained revision overflow")?,checkpoint:None,migration:None };
+            let state=RetainedStageState { version:1,owner:fence.owner,allocation:a.id(),file_id:a.file_id().context("retained file id missing")?.into(),parent_id:a.parent_id().into(),binding,enabled_revision:revision.checked_add(1).context("retained revision overflow")?,checkpoint:None,migration:None,migration_history:Vec::new() };
             ensure!(c.execute("UPDATE ferroc_fleet_meta SET version=CASE WHEN version=13 THEN 13 ELSE 12 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13)",[])?==1,"retained schema marker failed");
             s.retained=Some(Box::new(state));Ok(())
         })

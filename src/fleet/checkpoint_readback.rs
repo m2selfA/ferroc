@@ -3,6 +3,7 @@ use super::{
     allocation,
     fence::{FencedConnection, directory_id, file_id},
     identity::{open_private, open_stage},
+    job::JobSpec,
     journal::{JobKey, Journal, PrefixCheckpoint, Snapshot},
     state::Phase,
 };
@@ -35,12 +36,51 @@ impl CheckpointReadback {
         self.retained_length
     }
 }
+/// LOCAL pre-takeover read sequence, never a recovery plan or live owner.
+/// Observed owner/revision are selectors, not proof that an OS process stopped.
+/// ```compile_fail
+/// let _: ferroc::fleet::checkpoint_readback::RecoveryDraftObservation =
+///     serde_json::from_str("{}").unwrap();
+/// ```
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryDraftObservation {
+    old_job: JobSpec,
+    checkpoint: PrefixCheckpoint,
+    observed_owner: uuid::Uuid,
+    observed_revision: u64,
+    retained_length: u64,
+}
+impl RecoveryDraftObservation {
+    pub fn old_job(&self) -> &JobSpec {
+        &self.old_job
+    }
+    pub fn checkpoint(&self) -> &PrefixCheckpoint {
+        &self.checkpoint
+    }
+    pub fn observed_owner(&self) -> uuid::Uuid {
+        self.observed_owner
+    }
+    pub fn observed_revision(&self) -> u64 {
+        self.observed_revision
+    }
+    pub fn retained_length(&self) -> u64 {
+        self.retained_length
+    }
+}
+#[derive(Clone, Copy)]
+enum CheckpointSelection {
+    Recovered,
+    BeforeTakeover { owner: uuid::Uuid, revision: u64 },
+}
+
 fn current(
     db: &mut FencedConnection,
     s: &Snapshot,
     p: &Policy,
     file: &File,
     original: &File,
+    selection: CheckpointSelection,
 ) -> Result<File> {
     let now = Journal::existing_fenced(&mut db.connection, &db.fence)?
         .get(&JobKey::from_job(s.job()))?
@@ -48,7 +88,7 @@ fn current(
     ensure!(
         now.revision() == s.revision()
             && now.owner() == s.owner()
-            && now.phase() == Phase::Interrupted
+            && now.phase() == s.phase()
             && now.job().digest()? == s.job().digest()?
             && now.stage() == s.stage()
             && now.retained_stage() == s.retained_stage()
@@ -59,7 +99,10 @@ fn current(
     );
     let r = s.stage().context("checkpoint stage missing")?;
     let a = r.allocation().context("checkpoint allocation missing")?;
-    let (_, parent, id) = allocation::parent(p, s)?;
+    let (_, parent, id) = match selection {
+        CheckpointSelection::Recovered => allocation::parent(p, s)?,
+        CheckpointSelection::BeforeTakeover { .. } => allocation::observe_retained_parent(p, s)?,
+    };
     ensure!(
         id == a.parent_id()
             && directory_id(original)? == id
@@ -85,6 +128,58 @@ impl FencedConnection {
         fs_gate: Arc<Mutex<()>>,
         max_prefix_bytes: u64,
     ) -> Result<CheckpointReadback> {
+        self.read_retained_checkpoint(
+            key,
+            p,
+            fs_gate,
+            max_prefix_bytes,
+            CheckpointSelection::Recovered,
+        )
+        .map(|(_, readback)| readback)
+    }
+
+    /// Read-only LOCAL draft facts before metadata takeover. Exact selectors and
+    /// the native fence do not attest process exit or authorize a new receiver.
+    pub fn observe_recovery_draft(
+        &mut self,
+        key: &JobKey,
+        p: &Policy,
+        fs_gate: Arc<Mutex<()>>,
+        max_prefix_bytes: u64,
+        expected_owner: uuid::Uuid,
+        expected_revision: u64,
+    ) -> Result<RecoveryDraftObservation> {
+        ensure!(
+            !expected_owner.is_nil() && expected_owner != self.fence.owner && expected_revision > 0,
+            "recovery draft needs a different explicit owner and positive revision"
+        );
+        let (snapshot, readback) = self.read_retained_checkpoint(
+            key,
+            p,
+            fs_gate,
+            max_prefix_bytes,
+            CheckpointSelection::BeforeTakeover {
+                owner: expected_owner,
+                revision: expected_revision,
+            },
+        )?;
+        Ok(RecoveryDraftObservation {
+            old_job: snapshot.job().clone(),
+            checkpoint: readback.checkpoint,
+            observed_owner: snapshot.owner(),
+            observed_revision: readback.observed_revision,
+            retained_length: readback.retained_length,
+        })
+    }
+
+    fn read_retained_checkpoint(
+        &mut self,
+        key: &JobKey,
+        p: &Policy,
+        fs_gate: Arc<Mutex<()>>,
+        max_prefix_bytes: u64,
+        selection: CheckpointSelection,
+    ) -> Result<(Snapshot, CheckpointReadback)> {
         ensure!(
             max_prefix_bytes <= 1024 * 1024 * 1024,
             "checkpoint readback budget exceeds 1GiB"
@@ -114,18 +209,28 @@ impl FencedConnection {
             let r = s.stage().context("checkpoint stage missing")?;
             let a = r.allocation().context("checkpoint allocation missing")?;
             ensure!(
-                s.phase() == Phase::Interrupted
+                matches!(s.phase(), Phase::Transferring | Phase::Interrupted)
+                    && !s.is_migrated_origin()
                     && s.data_seal().is_none()
                     && s.intent().is_none()
                     && s.receipt().is_none()
                     && !a.is_anonymous()
-                    && s.owner() == self.fence.owner
                     && a.original_owner() != self.fence.owner
                     && state.original_owner() == a.original_owner()
                     && a.database_id() == Some(self.fence.database_id())
                     && a.database_parent_id() == Some(self.fence.database_parent_id()?.as_str()),
-                "checkpoint needs same-DB recovered stopped origin without commit/cancel history"
+                "checkpoint needs same-DB retained origin without commit/cancel history"
             );
+            match selection {
+                CheckpointSelection::Recovered => ensure!(
+                    s.phase() == Phase::Interrupted && s.owner() == self.fence.owner,
+                    "checkpoint needs same-DB recovered stopped origin without commit/cancel history"
+                ),
+                CheckpointSelection::BeforeTakeover { owner, revision } => ensure!(
+                    s.owner() == owner && s.revision() == revision,
+                    "recovery draft selected owner or revision changed"
+                ),
+            }
             ensure!(
                 checkpoint.bytes() <= max_prefix_bytes,
                 "checkpoint exceeds readback budget"
@@ -135,7 +240,7 @@ impl FencedConnection {
                 true,
             )?;
             let mut file = open_stage(r.path())?;
-            let _parent = current(self, &s, p, &file, &original)?;
+            let _parent = current(self, &s, p, &file, &original, selection)?;
             let length = file.metadata()?.len();
             ensure!(
                 checkpoint.bytes() <= length && length <= s.job().bytes_total,
@@ -146,7 +251,7 @@ impl FencedConnection {
             let mut buffer = [0u8; 65536];
             file.seek(SeekFrom::Start(0))?;
             while offset < checkpoint.bytes() {
-                let _parent = current(self, &s, p, &file, &original)?;
+                let _parent = current(self, &s, p, &file, &original, selection)?;
                 ensure!(
                     file.metadata()?.len() == length,
                     "retained stage length changed"
@@ -156,18 +261,19 @@ impl FencedConnection {
                 hash.update(&buffer[..n]);
                 offset += n as u64;
             }
-            let _parent = current(self, &s, p, &file, &original)?;
+            let _parent = current(self, &s, p, &file, &original, selection)?;
             ensure!(
                 file.metadata()?.len() == length
                     && <[u8; 32]>::from(hash.finalize()) == checkpoint.sha256(),
                 "persisted checkpoint prefix mismatch"
             );
             self.fence.check_connection(&self.connection)?;
-            Ok(CheckpointReadback {
+            let readback = CheckpointReadback {
                 checkpoint,
                 observed_revision: s.revision(),
                 retained_length: length,
-            })
+            };
+            Ok((s, readback))
         })();
         let restore = self
             .connection

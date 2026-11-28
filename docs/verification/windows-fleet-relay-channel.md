@@ -51,14 +51,14 @@ These are loopback intervals including readiness/peer startup, not pure network 
 
 ## Unclosed timing finding: do not erase a failure with a recheck
 
-First original-flags parallel `all-features.log` FAILED at `commit_admission_tests.rs:571`: the entire `reserve_commit` call measured **2.9294087s**, exceeding the existing2s negative gate. Earlier assertions had already observed the expected `database is locked` error and restored timeout5000. The measurement includes hashing/file validation/sync and SQL, so it does NOT establish2.929s spent in SQLite busy waiting.
+First original-flags parallel `all-features.log` FAILED at `commit_admission_tests.rs:571`: `admission-sql-busy` measured the complete `reserve_commit` call at **2.9294087s**, exceeding the existing 2s negative gate. In this mode, an external connection first completes `BEGIN IMMEDIATE`; only then does the test start its timer and call `reserve_commit`. The timer therefore excludes lock acquisition. The call enters `no_wait`, which obtains the host DB mutex with `try_lock`, reads the SQLite timeout, temporarily sets `busy_timeout=0`, executes the fenced action, and restores the previous timeout. The measured call still includes filesystem-gate snapshots/rechecks, file metadata/read/hash, `sync_data`, and SQL. This rules out time spent acquiring the external lock, but does not isolate filesystem, scheduling, or SQL phases and does not establish SQLite busy-wait time.
 
 - Frozen failed DEBUG TEST SHA: `a474aa6b64dc1b74d792cd7b572fc75783b0a0376841591253fefc3ae15ddd79`; raw source93, first log and verifier v1 retained.
 - Same DEBUG executable, original exact test at idle: passed,0.18s test interval /390ms parent interval.
 - Same DEBUG executable with8 exact default-router/KDF processes confirmed CPU-active first: SQL test passed,525ms whole-parent interval; every original load/SQL process exited and was waited. **This does not support attributing the first failure to KDF contention.**
 - Exactly ONE same-source/original-flags parallel recheck was run, with separate `all-features-recheck.log`; it and remaining suites passed. No product code, original2s/5s windows or parallel flags were changed.
 
-Root phase is **not established or fixed**; todo66 stays pending, separate from earlier process-output/deadline todo54. Recheck success is current regression evidence, not proof of historical root-cause closure. Do not claim an entirely failure-free run or production readiness.
+The exact historical phase is **not established or fixed**; todo66 stays pending, separate from earlier process-output/deadline todo54. The frozen original image and `all-features.log` are not present in the bounded current artifact path index; the archived report preserves their hashes/counts and the test-mode diagnosis. Idle, controlled-load, and one original-flags recheck results are current comparison evidence, not proof of historical root-cause closure. Do not claim an entirely failure-free run or production readiness.
 
 ## Provenance and remaining work
 

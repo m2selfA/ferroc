@@ -61,6 +61,23 @@ impl HostReceiver<'_, '_> {
         }
         result
     }
+    /// Select an explicit checkpoint cadence for the live writer. The cadence
+    /// is local configuration only; the first checkpoint must already exist for
+    /// a resumed receiver, and every later checkpoint is re-read from the File.
+    pub(crate) fn enable_checkpoint_interval(&mut self, interval: u64) -> Result<()> {
+        ensure!(
+            (65536..=1u64 << 30).contains(&interval),
+            "invalid checkpoint interval"
+        );
+        let checkpoint = self
+            .snapshot
+            .retained_stage()
+            .and_then(|state| state.checkpoint())
+            .context("checkpoint interval requires retained metadata")?;
+        self.checkpoint_interval = Some(interval);
+        self.checkpointed = checkpoint.bytes();
+        Ok(())
+    }
     /// Persist descriptive prefix metadata in the SAME gate as fresh sync/hash.
     /// No cached SyncedPrefixObservation input is accepted. The metadata is not
     /// a stable-byte guarantee, restart IO authority or permission to release debt.

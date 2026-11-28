@@ -20,6 +20,9 @@ pub mod fence;
 #[cfg(all(test, windows, feature = "gui"))]
 #[path = "gui_peer_tests.rs"]
 mod gui_peer_tests;
+pub(crate) mod history_mcp;
+pub mod history_query;
+pub mod history_query_backend;
 pub mod host;
 pub mod identity;
 mod identity_protection;
@@ -34,13 +37,17 @@ pub mod journal;
 pub mod lease;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux_stage;
+pub mod local_rounds;
 pub mod manifest;
 pub mod manifest_scan;
 pub mod manifest_view;
 pub(crate) mod mcp_transfer;
+// Also used by the GUI-independent controller in fleet-core-only builds.
+pub mod operator_approval;
 pub mod protocol;
 pub mod ranges;
 pub mod reconcile;
+pub mod recovery_proposal;
 pub mod relay_channel;
 pub mod relay_io;
 #[cfg(feature = "fleet-core")]
@@ -60,6 +67,8 @@ pub mod setup_lease;
 pub mod setup_resume;
 pub mod source;
 pub mod source_file;
+pub mod source_history_cli;
+pub mod source_task_journal;
 pub mod source_window;
 pub mod stage;
 pub mod state;

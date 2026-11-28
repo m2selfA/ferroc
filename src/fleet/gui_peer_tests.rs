@@ -231,6 +231,7 @@ async fn gui_http_mcp_drives_authenticated_file_to_sql_receipt_and_restarts_with
         axum::serve(listener, router).await.unwrap();
     });
     let target_runtime = Arc::new(Runtime::new(Policy::new(vec![target_dir.clone()], false)?));
+    let target_device_id = b.device_id.clone();
     let provision = SetupProvision::load(&target_config, &b.device_id)?;
     let (stop_target, target_stop) = tokio::sync::watch::channel(false);
     let target_owner = target_runtime.clone();
@@ -294,7 +295,17 @@ async fn gui_http_mcp_drives_authenticated_file_to_sql_receipt_and_restarts_with
         }
         ensure!(!destination.exists(), "MCP mode must wait for send_file");
         let task = client
-            .call("send_file", json!({"roundId":round_id,"timeoutMs":60000}))
+            .call(
+                "send_file",
+                json!({
+                    "sourceDeviceId": a.device_id,
+                    "targetDeviceId": target_device_id,
+                    "sourcePath": source,
+                    "destinationPath": destination,
+                    "idempotencyKey": "gui-real-http",
+                    "timeoutMs": 60000
+                }),
+            )
             .await?;
         let snapshot = tokio::time::timeout(Duration::from_secs(60), async {
             loop {

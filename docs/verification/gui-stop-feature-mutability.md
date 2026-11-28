@@ -1,0 +1,9 @@
+# Conditional GUI stop mutability (#122)
+
+`gui_service::stop` now binds `Running` as mutable only with `fleet-core`, the feature that owns the mutable approval controller. Removing the original `mut` parameter and adding a local `#[cfg(feature = "fleet-core")] let mut running = running;` is the only Rust change. Exact before/after comparison verifies all HTTP-close, stop signal, approval stop, relay/server wait and Runtime shutdown statements are unchanged.
+
+The real default strict-clippy red (Cargo101, unused_mut) is retained. The corrected default, gui-only, fleet-only and combined Linux all-target clippy builds all pass `-D warnings`; the same four explicit MSVC target combinations pass with process-local `RUSTFLAGS=-D warnings`. These are four native Linux compile checks and four Windows compile-only checks, not Windows runtime evidence.
+
+The original default library filter returned0 tests/14filtered and is explicitly nonqualifying. It is retained. Actual `tests/gui_service.rs` lifecycle runs pass2/0/1ignored in each of default and all-features: start/pause/stop/restart/token rotation/exit and occupied-port refusal/recovery. The all-features controller/guard library selection also passes5/0. No new product tests, no repeated full-source regression claim and no GUI mouse/tray qualification are introduced.
+
+Current216 Rust/Cargo map `c1956d129ea6734b67cb0e0301fd06d7cdf06ebbf13f7476c6ea569493c8a72c`, archive `a97f5e8a5d11e23b781384925224504695412df0ce8f49ca46b999502ffcbdcd`. The preceding #121 resolver full qualification belongs to its exact `78b3...` source; this report is the bounded one-file follow-up. Original failure/zero-filter outputs remain in `artifacts/3dv0-main-development/gui-stop-feature-mutability-v1/`. No dependency, protocol, permission, lifecycle ordering, service, commit, push or tag changes.

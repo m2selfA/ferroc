@@ -142,3 +142,79 @@ pub(super) fn publish(file: &File, parent: &File, name: &std::ffi::OsStr) -> Res
         .context("Linux parent fsync failed after publication; effects exist")?;
     Ok(())
 }
+/// Publish a retained named stage through the same pinned parent directory.
+/// renameat2 with RENAME_NOREPLACE preserves no-clobber creation; replacement
+/// uses one atomic rename after the caller's in-gate pre-image check. The live
+/// stage FD and both path objects are rechecked before/after the syscall.
+pub(super) fn publish_named(
+    file: &File,
+    parent: &File,
+    stage: &std::ffi::OsStr,
+    name: &std::ffi::OsStr,
+    replace: bool,
+) -> Result<()> {
+    let id = super::fence::file_id(file)?;
+    super::identity::validate_private(parent, true)?;
+    let stage = component(stage)?;
+    let name = component(name)?;
+    let source_fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            stage.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    ensure!(
+        source_fd >= 0,
+        "retained named stage disappeared before publication"
+    );
+    let source = unsafe { File::from_raw_fd(source_fd) };
+    ensure!(
+        super::fence::file_id(&source)? == id,
+        "retained named stage object changed before publication"
+    );
+    drop(source);
+    let rc = if replace {
+        unsafe {
+            libc::renameat(
+                parent.as_raw_fd(),
+                stage.as_ptr(),
+                parent.as_raw_fd(),
+                name.as_ptr(),
+            )
+        }
+    } else {
+        // Do not fall back to a clobbering rename when renameat2 is unavailable.
+        unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                parent.as_raw_fd(),
+                stage.as_ptr(),
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                1u32,
+            ) as i32
+        }
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("Linux retained named-stage publication failed; effects may exist");
+    }
+    let target_fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    ensure!(target_fd >= 0, "published named target cannot be reopened");
+    let target = unsafe { File::from_raw_fd(target_fd) };
+    ensure!(
+        super::fence::file_id(&target)? == id && super::fence::file_id(file)? == id,
+        "published named target object changed"
+    );
+    parent
+        .sync_all()
+        .context("Linux parent fsync failed after named publication; effects may exist")?;
+    Ok(())
+}

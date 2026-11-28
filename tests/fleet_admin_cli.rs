@@ -7,8 +7,13 @@ use std::{
 };
 const KEY: &str = "4242424242424242424242424242424242424242424242424242424242424242";
 const FLEET: &str = "77777777-7777-4777-8777-777777777777";
+fn test_binary() -> PathBuf {
+    std::env::var_os("FERROC_TEST_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ferroc").into())
+}
 fn run_key(root: &Path, device: &str, args: &[&str], key: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferroc"))
+    Command::new(test_binary())
         .args([
             "fleet",
             "--store",
@@ -69,9 +74,170 @@ fn pair() -> (tempfile::TempDir, PathBuf, Value) {
 }
 
 #[test]
+fn operator_draft_cli_emits_two_independently_readable_cards_without_state() {
+    use ferroc::fleet::{
+        job::JOB_VERSION, operator_approval::ApprovalCandidate, protocol::device_digest,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use uuid::Uuid;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("review.json");
+    let src = tmp.path().join("unopened-source.bin");
+    let dst = tmp.path().join("uncreated-target.bin");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let round = Uuid::new_v4();
+    let mut description = json!({
+        "version": 1, "sourceDeviceId": "draft-source", "targetDeviceId": "draft-target",
+        "clockUncertaintyMs": 100,
+        "round": {"id": round, "role": "target",
+            "job": {"version": JOB_VERSION, "fleetId": Uuid::new_v4(),
+                "sourceDevice": device_digest("draft-source").unwrap(),
+                "targetDevice": device_digest("draft-target").unwrap(),
+                "transferId": Uuid::new_v4(), "fileId": Uuid::new_v4(),
+                "sourcePath": src, "destinationPath": dst, "bytesTotal": 3,
+                "sha256": vec![1u8; 32], "overwrite": false, "preImageSha256": null, "route": "relayOnly",
+                "deadlineMs": now + 120_000, "idempotencyKey": "operator-draft-test"},
+            "sourceSession": Uuid::new_v4(), "targetSession": Uuid::new_v4(), "chunkBytes": 65536,
+            "issuedAtMs": now - 1000, "leaseMs": 120_000,
+            "authorizationId": Uuid::new_v4(), "keyEpoch": Uuid::new_v4()}
+    });
+    let call = || {
+        Command::new(test_binary())
+            .current_dir(tmp.path())
+            .args(["--no-transfers", "fleet-operator-draft", "--description"])
+            .arg(&input)
+            .output()
+            .unwrap()
+    };
+    let original = serde_json::to_vec(&description).unwrap();
+    std::fs::write(&input, &original).unwrap();
+    let out = call();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let draft: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(draft["authority"], false);
+    assert_eq!(draft["targetCard"], description);
+    let mut expected_source = description.clone();
+    expected_source["round"]["role"] = json!("source");
+    assert_eq!(draft["sourceCard"], expected_source);
+    assert_eq!(std::fs::read(&input).unwrap(), original);
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    for key in ["sourceCard", "targetCard"] {
+        let p = tmp.path().join(format!("{key}.json"));
+        std::fs::write(&p, serde_json::to_vec_pretty(&draft[key]).unwrap()).unwrap();
+        let card = ApprovalCandidate::load(&p).unwrap();
+        assert_eq!(draft["grantDigest"], card.summary().grant_digest);
+        assert_eq!(card.summary().round_id, round);
+    }
+    assert!(!src.exists() && !dst.exists());
+    for (field, value) in [
+        ("sourceDeviceId", json!("different-peer")),
+        ("approved", json!(true)),
+    ] {
+        let mut invalid = description.clone();
+        invalid[field] = value;
+        std::fs::write(&input, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        let out = call();
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "accepted {field}"
+        );
+    }
+    description["round"]["issuedAtMs"] = json!(now - 121_000);
+    std::fs::write(&input, serde_json::to_vec(&description).unwrap()).unwrap();
+    let out = call();
+    assert!(!out.status.success() && out.stdout.is_empty());
+}
+
+#[test]
+fn operator_request_cli_emits_complete_handoff_and_rejects_mixed_inputs() {
+    use ferroc::fleet::{operator_approval::ApprovalCandidate, route_control::ApprovedDataRoutes};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("request.json");
+    let input = json!({"version":1,"fleetId":uuid::Uuid::new_v4(),
+        "sourceDeviceId":"request-source","targetDeviceId":"request-target",
+        "sourcePath":tmp.path().join("not-read.bin"),"destinationPath":tmp.path().join("not-created.bin"),
+        "bytesTotal":3,"sha256":"01".repeat(32),"idempotencyKey":"request-cli",
+        "timeoutMs":120000,"clockUncertaintyMs":100});
+    let raw = serde_json::to_vec(&input).unwrap();
+    std::fs::write(&path, &raw).unwrap();
+    let out = Command::new(test_binary())
+        .args(["--no-transfers", "fleet-operator-draft", "--request"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let draft: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), raw);
+    assert_eq!(draft["authority"], false);
+    assert_eq!(draft["sourceContentVerified"], false);
+    for key in ["sourceCard", "targetCard"] {
+        let card = tmp.path().join(format!("{key}.json"));
+        std::fs::write(&card, serde_json::to_vec(&draft[key]).unwrap()).unwrap();
+        assert_eq!(
+            ApprovalCandidate::load(&card)
+                .unwrap()
+                .summary()
+                .grant_digest,
+            draft["grantDigest"]
+        );
+    }
+    let route = tmp.path().join("routes.json");
+    std::fs::write(&route, serde_json::to_vec(&draft["relayConfig"]).unwrap()).unwrap();
+    ApprovedDataRoutes::load(&route).unwrap();
+    assert_eq!(draft["sendFile"]["name"], "send_file");
+    for field in [
+        "sourceDeviceId",
+        "targetDeviceId",
+        "sourcePath",
+        "destinationPath",
+        "idempotencyKey",
+        "timeoutMs",
+    ] {
+        assert_eq!(draft["sendFile"]["arguments"][field], input[field]);
+    }
+    let both = Command::new(test_binary())
+        .args(["fleet-operator-draft", "--request"])
+        .arg(&path)
+        .arg("--description")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(both.status.code(), Some(2));
+    assert!(both.stdout.is_empty());
+    let neither = Command::new(test_binary())
+        .arg("fleet-operator-draft")
+        .output()
+        .unwrap();
+    assert_eq!(neither.status.code(), Some(2));
+    assert!(neither.stdout.is_empty());
+    let mut bad = input;
+    bad["approved"] = json!(true);
+    std::fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    let bad = Command::new(test_binary())
+        .args(["fleet-operator-draft", "--request"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+}
+
+#[test]
 fn cli_setup_flags_are_explicit_and_require_prior_pairing() {
     for subcommand in ["relay", "agent"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_ferroc"))
+        let out = Command::new(test_binary())
             .args([subcommand, "--help"])
             .output()
             .unwrap();
@@ -79,7 +245,7 @@ fn cli_setup_flags_are_explicit_and_require_prior_pairing() {
         assert!(String::from_utf8_lossy(&out.stdout).contains("--fleet-setup"));
     }
     let root = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_ferroc"))
+    let out = Command::new(test_binary())
         .args([
             "agent",
             "--no-proxy",
@@ -110,7 +276,7 @@ fn cli_native_default_protection_never_falls_back_to_plaintext() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("identity");
     let command = |action: &str| {
-        Command::new(env!("CARGO_BIN_EXE_ferroc"))
+        Command::new(test_binary())
             .args([
                 "fleet",
                 "--store",
@@ -288,7 +454,7 @@ fn cli_wrapping_key_errors_do_not_echo_secret_values() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains(secret));
     assert!(!String::from_utf8_lossy(&out.stdout).contains(secret));
     assert!(!root.exists());
-    let out = Command::new(env!("CARGO_BIN_EXE_ferroc"))
+    let out = Command::new(test_binary())
         .args([
             "fleet",
             "--store",
@@ -311,7 +477,7 @@ fn cli_wrapping_key_errors_do_not_echo_secret_values() {
 fn cli_no_transfers_rejects_configuration_before_creating_files() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("identity");
-    let out = Command::new(env!("CARGO_BIN_EXE_ferroc"))
+    let out = Command::new(test_binary())
         .args([
             "--no-transfers",
             "fleet",
@@ -331,10 +497,7 @@ fn cli_no_transfers_rejects_configuration_before_creating_files() {
     assert!(!out.status.success());
     assert!(!root.exists());
     // The old shared tool catalog is unchanged even in a fleet-core build.
-    let out = Command::new(env!("CARGO_BIN_EXE_ferroc"))
-        .arg("tools")
-        .output()
-        .unwrap();
+    let out = Command::new(test_binary()).arg("tools").output().unwrap();
     assert!(out.status.success());
     let catalog = String::from_utf8(out.stdout).unwrap();
     for tool in ["send_file", "sync_dir", "transfer_get", "transfer_cancel"] {

@@ -37,6 +37,7 @@ const MAX_ENVELOPE: usize = 2 * MAX_SETUP_MESSAGE + 4096;
 /// Trusted LOCAL authority decision for signing time only. No input comes from
 /// the wire; this does NOT create/refresh a TrustedTimeAnchor or live lease.
 pub type ApprovedSetupNow = dyn Fn() -> Result<u64> + Send + Sync;
+#[derive(Clone)]
 pub struct ConfiguredSetupPeer {
     pub device: String,
     pub fingerprint: Fingerprint,

@@ -21,8 +21,17 @@ use tokio::{
 };
 
 #[cfg(all(test, feature = "fleet-core"))]
+#[path = "gui_service_native_approval_tests.rs"]
+mod native_approval_tests;
+#[cfg(all(test, feature = "fleet-core"))]
 #[path = "gui_service_tests.rs"]
 mod tests;
+
+#[cfg(feature = "fleet-core")]
+#[path = "gui_approval.rs"]
+mod approval;
+#[cfg(feature = "fleet-core")]
+pub use approval::{FleetApprovalPhase, FleetApprovalSnapshot};
 
 #[derive(Clone)]
 pub struct GuiOptions {
@@ -89,6 +98,10 @@ pub struct GuiSnapshot {
     pub http: Option<HttpSnapshot>,
     #[cfg(feature = "fleet-core")]
     pub fleet_tasks: Option<FleetTaskSummary>,
+    #[cfg(feature = "fleet-core")]
+    pub fleet_approval: Option<FleetApprovalSnapshot>,
+    #[cfg(feature = "fleet-core")]
+    pub fleet_approval_notice: String,
 }
 struct State {
     phase: Phase,
@@ -100,6 +113,10 @@ struct State {
     http: Option<HttpMcp>,
     #[cfg(feature = "fleet-core")]
     fleet_runtime: std::sync::Weak<Runtime>,
+    #[cfg(feature = "fleet-core")]
+    fleet_approval: Option<FleetApprovalSnapshot>,
+    #[cfg(feature = "fleet-core")]
+    fleet_approval_notice: String,
 }
 #[derive(Clone)]
 pub struct GuiControl {
@@ -114,6 +131,8 @@ enum Command {
     Start(Box<GuiOptions>),
     Stop,
     Quit,
+    #[cfg(feature = "fleet-core")]
+    Fleet(approval::Request),
 }
 struct Running {
     runtime: Arc<Runtime>,
@@ -121,6 +140,8 @@ struct Running {
     stop: watch::Sender<bool>,
     server: JoinHandle<()>,
     relay: Option<JoinHandle<()>>,
+    #[cfg(feature = "fleet-core")]
+    approval: approval::Controller,
 }
 impl GuiService {
     pub fn new() -> Result<Self> {
@@ -134,6 +155,10 @@ impl GuiService {
             http: None,
             #[cfg(feature = "fleet-core")]
             fleet_runtime: std::sync::Weak::new(),
+            #[cfg(feature = "fleet-core")]
+            fleet_approval: None,
+            #[cfg(feature = "fleet-core")]
+            fleet_approval_notice: "未审阅或批准本机作业。".into(),
         }));
         let (tx, mut rx) = mpsc::channel(32);
         let control = GuiControl {
@@ -150,7 +175,15 @@ impl GuiService {
             .spawn(move || {
                 runtime.block_on(async move {
                     let mut active: Option<Running> = None;
-                    while let Some(command) = rx.recv().await {
+                    loop {
+                        #[cfg(feature = "fleet-core")]
+                        let command = tokio::select! {
+                            command = rx.recv() => command,
+                            (id,phase) = approval::next(&mut active) => { approval::completed(&state,id,phase); continue; },
+                        };
+                        #[cfg(not(feature = "fleet-core"))]
+                        let command = rx.recv().await;
+                        let Some(command) = command else { break; };
                         match command {
                             Command::Start(options) if active.is_none() => {
                                 {
@@ -172,6 +205,14 @@ impl GuiService {
                                 }
                             }
                             Command::Start(_) => {}
+                            #[cfg(feature = "fleet-core")]
+                            Command::Fleet(request) => {
+                                if let Some(running) = active.as_mut() {
+                                    running.approval.handle(&running.runtime,&state,request).await;
+                                } else {
+                                    state.lock().expect("GUI state").fleet_approval_notice = "请先启动已配置 fleet 的本机 Agent。".into();
+                                }
+                            }
                             Command::Stop | Command::Quit => {
                                 let quit = matches!(command, Command::Quit);
                                 if let Some(running) = active.take() {
@@ -229,6 +270,10 @@ impl GuiControl {
                 .upgrade()
                 .and_then(|runtime| runtime.fleet_tasks().ok().flatten()?.snapshots().ok())
                 .map(FleetTaskSummary::from_snapshots),
+            #[cfg(feature = "fleet-core")]
+            fleet_approval: s.fleet_approval.clone(),
+            #[cfg(feature = "fleet-core")]
+            fleet_approval_notice: s.fleet_approval_notice.clone(),
         }
     }
     pub fn start(&self, options: GuiOptions) -> Result<()> {
@@ -244,6 +289,20 @@ impl GuiControl {
     pub fn quit(&self) -> Result<()> {
         self.tx
             .try_send(Command::Quit)
+            .map_err(|_| anyhow::anyhow!("GUI command queue unavailable"))
+    }
+    /// Explicit native UI action; not accessible from HTTP/MCP or relay tools.
+    #[cfg(feature = "fleet-core")]
+    pub fn review_fleet_job(&self, path: PathBuf) -> Result<()> {
+        self.tx
+            .try_send(Command::Fleet(approval::Request::Review(path)))
+            .map_err(|_| anyhow::anyhow!("GUI command queue unavailable"))
+    }
+    /// Confirm only the exact review token currently shown by the local UI.
+    #[cfg(feature = "fleet-core")]
+    pub fn confirm_fleet_job(&self, review_id: uuid::Uuid) -> Result<()> {
+        self.tx
+            .try_send(Command::Fleet(approval::Request::Confirm(review_id)))
             .map_err(|_| anyhow::anyhow!("GUI command queue unavailable"))
     }
     pub fn pause(&self, paused: bool) {
@@ -386,7 +445,8 @@ async fn start(options: GuiOptions, state: Arc<Mutex<State>>) -> Result<Running>
                 Ok::<_, anyhow::Error>(credentials)
             };
             let credentials =
-                tokio::select! { result=connect=>result, _=stopped.changed()=>return };
+                tokio::select! { result=connect=>result, _=stopped.changed()=>return }
+                    .map(Arc::new);
             #[cfg(feature = "fleet-core")]
             let fleet = match (&credentials, options.fleet_setup.as_deref()) {
                 // The provision is loaded HERE, against the real device id, and is
@@ -397,6 +457,12 @@ async fn start(options: GuiOptions, state: Arc<Mutex<State>>) -> Result<Running>
                             // Registration consumes one Arc handle; the session keeps
                             // the same provision, so both see identical approvals.
                             let shared = std::sync::Arc::new(provision);
+                            if shared.mcp_history_requested() {
+                                runtime
+                                    .open_fleet_history_mcp(shared.clone(), credentials.clone())?;
+                                state.lock().expect("GUI state").fleet_runtime =
+                                    Arc::downgrade(&runtime);
+                            }
                             if shared.mcp_transfer_requested() {
                                 runtime.open_fleet_mcp(shared.clone(), 8)?;
                                 state.lock().expect("GUI state").fleet_runtime =
@@ -413,6 +479,14 @@ async fn start(options: GuiOptions, state: Arc<Mutex<State>>) -> Result<Running>
                     #[cfg(feature = "fleet-core")]
                     if let Some(fleet) = fleet {
                         match fleet {
+                            Ok(provision) if provision.mcp_history_requested() => {
+                                state.lock().expect("GUI state").relay =
+                                    "本机显式历史查询待命".into();
+                                if !*stopped.borrow() {
+                                    let _ = stopped.changed().await;
+                                }
+                                Ok(())
+                            }
                             Ok(provision) => {
                                 transport::run_with_setup_observed_until(
                                     runtime,
@@ -458,17 +532,31 @@ async fn start(options: GuiOptions, state: Arc<Mutex<State>>) -> Result<Running>
         stop,
         server,
         relay,
+        #[cfg(feature = "fleet-core")]
+        approval: approval::Controller::default(),
     })
 }
 async fn stop(running: Running, state: &Arc<Mutex<State>>) {
+    #[cfg(feature = "fleet-core")]
+    let mut running = running;
     {
         let mut s = state.lock().expect("GUI state");
         s.phase = Phase::Stopping;
         s.detail = "停止接收新请求；等待已接收调用完成，不承诺回滚。".into();
         s.token = None;
+        #[cfg(feature = "fleet-core")]
+        {
+            s.fleet_approval = None;
+            s.fleet_approval_notice =
+                "本机审批随此运行实例停止；激活和传输副作用不承诺回滚。".into();
+        }
     }
+    // Close external MCP admissions and cut the active relay session before
+    // dropping its bounded native approval observers.
     running.http.close();
     let _ = running.stop.send(true);
+    #[cfg(feature = "fleet-core")]
+    running.approval.stop().await;
     let _ = running.server.await;
     running.http.wait_idle().await;
     if let Some(relay) = running.relay {

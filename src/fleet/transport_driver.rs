@@ -9,10 +9,16 @@
 //! pump only reports an authenticated peer statement.
 use super::control::Receipt;
 #[cfg(any(windows, target_os = "linux"))]
-use super::{host::FleetHost, inventory::InventoryLimits, relay_io::run_target_with_renewal};
+use super::source_task_journal::{SourceRecoveryPhase, SourceTaskJournal};
+#[cfg(any(windows, target_os = "linux"))]
+use super::{
+    host::FleetHost,
+    inventory::InventoryLimits,
+    relay_io::{run_resumed_target_with_checkpoints, run_target_with_renewal},
+};
 use super::{
     relay_io::{FleetLink, NoRenewal, run_source_with_renewal},
-    setup_config::TransferPlan,
+    setup_config::{RecoveryPlan, TransferPlan},
     setup_lease::SetupLease,
     source::PeerCommitObservation,
 };
@@ -56,7 +62,32 @@ pub(crate) struct TransferPlanSnapshot {
     #[cfg(any(windows, target_os = "linux"))]
     host_db: Option<PathBuf>,
     #[cfg(any(windows, target_os = "linux"))]
+    source_task_db: Option<PathBuf>,
+    #[cfg(any(windows, target_os = "linux"))]
     create_parents_below: Option<PathBuf>,
+}
+
+/// Local execution context, never deserialized or reconstructed from history.
+/// MCP supplies its existing source journal owner; stock execution opens its
+/// explicitly configured source DB as before.
+pub(crate) struct ResumeExecution {
+    recovery: RecoveryPlan,
+    #[cfg(any(windows, target_os = "linux"))]
+    source_journal: Option<Arc<SourceTaskJournal>>,
+}
+impl ResumeExecution {
+    pub(crate) fn new(recovery: RecoveryPlan) -> Self {
+        Self {
+            recovery,
+            #[cfg(any(windows, target_os = "linux"))]
+            source_journal: None,
+        }
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn with_source_journal(mut self, journal: Option<Arc<SourceTaskJournal>>) -> Self {
+        self.source_journal = journal;
+        self
+    }
 }
 
 impl TransferPlanSnapshot {
@@ -68,6 +99,8 @@ impl TransferPlanSnapshot {
             retained_checkpoint_bytes: plan.retained_checkpoint_bytes(),
             #[cfg(any(windows, target_os = "linux"))]
             host_db: plan.host_db().map(|p| p.to_path_buf()),
+            #[cfg(any(windows, target_os = "linux"))]
+            source_task_db: plan.source_task_db().map(|p| p.to_path_buf()),
             #[cfg(any(windows, target_os = "linux"))]
             create_parents_below: plan.create_parents_below().map(|p| p.to_path_buf()),
         }
@@ -117,13 +150,64 @@ fn log_resume_admission(role: &str, job_digest: [u8; 32], condition_digest: [u8;
 /// stopped-owner selection is LOCAL and never supplied by a relay message.
 pub(crate) async fn run_resumed_transfer(
     runtime: Arc<Runtime>,
+    owner: super::setup_resume::ResumeSetupLease,
+    token: String,
+    plan: TransferPlanSnapshot,
+    recovery: RecoveryPlan,
+    budget: Duration,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<TransferOutcome> {
+    Box::pin(run_resumed_transfer_inner(
+        runtime,
+        owner,
+        token,
+        plan,
+        ResumeExecution::new(recovery),
+        budget,
+        stop,
+    ))
+    .await
+}
+
+/// The same authenticated recovery owner, selected only by the local MCP task.
+pub(crate) async fn run_resumed_source(
+    runtime: Arc<Runtime>,
+    owner: super::setup_resume::ResumeSetupLease,
+    token: String,
+    plan: TransferPlanSnapshot,
+    execution: ResumeExecution,
+    budget: Duration,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<PeerCommitObservation> {
+    ensure!(
+        plan.role == super::protocol::Direction::SourceToTarget,
+        "MCP recovery entry only drives source rounds"
+    );
+    match Box::pin(run_resumed_transfer_inner(
+        runtime, owner, token, plan, execution, budget, stop,
+    ))
+    .await?
+    {
+        TransferOutcome::SourceObserved(observed) => Ok(*observed),
+        #[cfg(any(windows, target_os = "linux"))]
+        TransferOutcome::TargetSettled(_) => {
+            anyhow::bail!("source recovery entry produced target outcome")
+        }
+    }
+}
+
+async fn run_resumed_transfer_inner(
+    runtime: Arc<Runtime>,
     mut owner: super::setup_resume::ResumeSetupLease,
     token: String,
     plan: TransferPlanSnapshot,
-    recovery: super::setup_config::RecoveryPlan,
+    execution: ResumeExecution,
     budget: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<TransferOutcome> {
+    let recovery = execution.recovery;
+    #[cfg(any(windows, target_os = "linux"))]
+    let source_journal = execution.source_journal;
     ensure!(owner.role() == plan.role, "resume transfer role mismatch");
     ensure!(
         !budget.is_zero() && budget <= Duration::from_secs(300),
@@ -138,9 +222,46 @@ pub(crate) async fn run_resumed_transfer(
         .condition()
         .context("resume condition missing")?
         .prefix_bytes();
-    let link = owner
+    #[cfg(any(windows, target_os = "linux"))]
+    let source_recovery = if plan.role == super::protocol::Direction::SourceToTarget {
+        let journal = match source_journal {
+            Some(journal) => Some(journal),
+            None => plan
+                .source_task_db
+                .as_deref()
+                .map(SourceTaskJournal::open)
+                .transpose()?
+                .map(Arc::new),
+        };
+        let input = recovery.source_history_input(owner.grant())?;
+        ensure!(
+            input.condition_digest == condition_digest && input.checkpoint_bytes == prefix,
+            "local recovery selection differs from authenticated owner"
+        );
+        if let Some(journal) = &journal {
+            journal.begin_recovery(&input)?;
+        }
+        Some((journal, input))
+    } else {
+        None
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let source_recovery: Option<()> = None;
+    let link = match owner
         .connect_link(&runtime.policy.network, &token, budget)
-        .await?;
+        .await
+    {
+        Ok(link) => link,
+        Err(error) => {
+            #[cfg(any(windows, target_os = "linux"))]
+            if let Some((journal, input)) = source_recovery.as_ref()
+                && let Some(journal) = journal.as_ref()
+            {
+                let _ = journal.finish_recovery(input, SourceRecoveryPhase::Interrupted);
+            }
+            return Err(error);
+        }
+    };
     let mut none = NoRenewal;
     match plan.role {
         super::protocol::Direction::SourceToTarget => {
@@ -154,9 +275,30 @@ pub(crate) async fn run_resumed_transfer(
                 "recovery must not encode before READY"
             );
             log_resume_admission("source", job_digest, condition_digest, prefix);
-            let observed = tokio::select! {
-                _=wait_stop(&mut stop)=>anyhow::bail!("resume source cancelled; effects may exist"),
-                result=Box::pin(run_source_with_renewal(window,link,&mut none))=>result?,
+            let result = tokio::select! {
+                _=wait_stop(&mut stop)=>Err(anyhow::anyhow!("resume source cancelled; effects may exist")),
+                result=Box::pin(run_source_with_renewal(window,link,&mut none))=>result,
+            };
+            let observed = match result {
+                Ok(observed) => {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if let Some((journal, input)) = source_recovery.as_ref()
+                        && let Some(journal) = journal.as_ref()
+                    {
+                        journal
+                            .finish_recovery(input, SourceRecoveryPhase::PeerReportedCompleted)?;
+                    }
+                    observed
+                }
+                Err(error) => {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if let Some((journal, input)) = source_recovery.as_ref()
+                        && let Some(journal) = journal.as_ref()
+                    {
+                        let _ = journal.finish_recovery(input, SourceRecoveryPhase::Interrupted);
+                    }
+                    return Err(error);
+                }
             };
             log_completion("peerReportedCompleted", job_digest, observed.receipt());
             Ok(TransferOutcome::SourceObserved(Box::new(observed)))
@@ -175,7 +317,11 @@ pub(crate) async fn run_resumed_transfer(
                     let receiver=owner.into_recovery_receiver(&host,&recovery)?;
                     ensure!(receiver.resumed_prefix()==Some(prefix),"admitted resume prefix differs");
                     log_resume_admission("target",job_digest,condition_digest,prefix);
-                    Box::pin(run_target_with_renewal(receiver,link,&mut none)).await
+                    if let Some(interval) = plan.retained_checkpoint_bytes {
+                        Box::pin(run_resumed_target_with_checkpoints(receiver, link, interval)).await
+                    } else {
+                        Box::pin(run_target_with_renewal(receiver, link, &mut none)).await
+                    }
                 }=>result,
             };
             let closed = host.close();
@@ -259,12 +405,16 @@ pub(crate) async fn run_leased_transfer(
                         owner.into_receiver(&host)?
                     };
                     #[cfg(target_os = "linux")]
-                    let receiver = {
-                        ensure!(plan.linux_anonymous_stage, "Linux anonymous mode requires explicit approval");
+                    let receiver = if plan.linux_anonymous_stage {
                         owner.into_linux_anonymous_receiver(&host)?
+                    } else {
+                        owner.into_receiver(&host)?
                     };
                     if let Some(interval) = plan.retained_checkpoint_bytes {
-                        Box::pin(super::relay_io::run_target_with_checkpoints(receiver, link, interval)).await
+                        Box::pin(super::relay_io::run_resumed_target_with_checkpoints(
+                            receiver, link, interval,
+                        ))
+                        .await
                     } else {
                         Box::pin(run_target_with_renewal(receiver, link, &mut none)).await
                     }

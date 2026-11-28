@@ -261,14 +261,67 @@ fn linux_anonymous_schema_downgrade_is_rejected_without_exempting_debt() {
 }
 
 #[test]
-fn linux_legacy_named_receiver_cannot_enter_anonymous_publication_path() {
+fn local_history_is_fenced_local_evidence_and_never_ack_reconciliation() {
+    let (_t, p, r) = fixture();
+    let h = r.open_fleet_host(&p, InventoryLimits::default()).unwrap();
+    let (_source, recv, fin) = super::fill(&h, &p, b"abc");
+    let key = JobKey::from_job(recv.snapshot().job());
+
+    let before = h.observe_local_history(&key).unwrap().unwrap();
+    assert!(!before.target_settled_locally());
+    assert!(before.receipt().is_none());
+    assert_eq!(
+        before.remote_ack_delivery(),
+        crate::fleet::journal::RemoteAckDelivery::Unknown
+    );
+
+    let done = recv
+        .seal_finish(&fin)
+        .unwrap()
+        .prepare_commit()
+        .unwrap()
+        .attempt_local_publication()
+        .unwrap()
+        .record_target_observation()
+        .unwrap()
+        .settle_local()
+        .unwrap();
+    let after = h.observe_local_history(&key).unwrap().unwrap();
+    assert!(after.target_settled_locally());
+    assert_eq!(after.phase(), Phase::Completed);
+    assert_eq!(after.receipt(), Some(done.receipt()));
+    assert_eq!(after.job_key(), &key);
+    assert_eq!(after.job_digest(), done.snapshot().job().digest().unwrap());
+
+    let json = serde_json::to_value(&after).unwrap();
+    assert_eq!(json["targetSettledLocally"], true);
+    assert_eq!(json["remoteAckDelivery"], "unknown");
+    assert!(json.get("sourcePath").is_none());
+    assert!(json.get("destinationPath").is_none());
+    assert!(json.get("stage").is_none());
+    drop(done);
+    h.close().unwrap();
+}
+
+#[test]
+fn linux_named_receiver_publishes_without_anonymous_path() {
     let (_t, p, r) = fixture();
     let h = r.open_fleet_host(&p, InventoryLimits::default()).unwrap();
     let (_, recv, fin) = super::fill(&h, &p, b"abc");
-    let c = recv.seal_finish(&fin).unwrap().prepare_commit().unwrap();
-    assert!(c.attempt_local_publication().is_err());
-    assert_eq!(h.inventory().unwrap().recorded_usage(), (3, 1));
-    assert_ne!(schema(&p), 11);
+    let stage = recv.snapshot().stage().unwrap().path().to_owned();
+    let candidate = recv.seal_finish(&fin).unwrap().prepare_commit().unwrap();
+    let published = candidate.attempt_local_publication().unwrap();
+    let receipted = published.record_target_observation().unwrap();
+    let done = receipted.settle_local().unwrap();
+    assert_eq!(done.snapshot().phase(), Phase::Completed);
+    assert!(done.snapshot().stage().is_none());
+    assert!(!stage.exists());
+    assert_eq!(
+        std::fs::read(p.with_file_name("target.bin")).unwrap(),
+        b"abc"
+    );
+    assert_eq!(h.inventory().unwrap().recorded_usage(), (0, 0));
+    drop(done);
     h.close().unwrap();
 }
 /// Replacement offer whose pre-image is the bytes actually on disk.

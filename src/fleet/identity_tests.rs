@@ -389,7 +389,8 @@ fn identity_process_child() {
     let t = transcript(loaded.public());
     let signature = loaded.sign(&t, Direction::SourceToTarget).unwrap();
     let output = serde_json::json!({"public":hex(&loaded.public()),"signature":hex(&signature)});
-    println!("IDENTITY-PROBE: {output}");
+    // Serial libtest writes its progress prefix without a trailing newline.
+    println!("\nIDENTITY-PROBE: {output}");
 }
 #[test]
 fn independent_process_loads_same_key_and_signs_verifiable_transcript() {

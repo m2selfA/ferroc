@@ -20,6 +20,9 @@ pub type Stream = Box<dyn Io>;
 pub const USER: &str = "fixture-user";
 pub const PASSWORD: &str = "proxy-secret-must-not-appear";
 pub fn ca_file() -> std::path::PathBuf {
+    if let Some(root) = std::env::var_os("FERROC_TEST_FIXTURE_ROOT") {
+        return std::path::PathBuf::from(root).join("proxy-test-root.pem");
+    }
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/proxy-test-root.pem")
 }
 pub fn tls_acceptor() -> tokio_rustls::TlsAcceptor {

@@ -115,9 +115,205 @@ fn local_recovery_fixture(f: &F) -> (Value, RecoveryPlan, ValidatedGrant) {
             stopped_owner: None,
             revision: None,
             max_prefix_bytes: 3,
+            lineage_id: None,
+            generation: 1,
         },
         next,
     )
+}
+#[test]
+fn history_config_selects_one_round_and_rejects_wrong_database_role() {
+    let f = fixture();
+    let round_id = f.value["rounds"][0]["id"].clone();
+    let mut valid = f.value.clone();
+    valid["history"] = json!({
+        "roundId": round_id,
+        "requestId": Uuid::new_v4(),
+        "sourceTaskDb": f._root.path().join("source.db"),
+    });
+    write(&f, &valid);
+    with_env(|| {
+        let provision = SetupProvision::load(&f.path, "dev-a").unwrap();
+        let selected = provision.history_round().unwrap().unwrap();
+        assert_eq!(
+            selected.0,
+            valid["rounds"][0]["id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap()
+        );
+        assert_eq!(selected.1, RoleFile::Source);
+        assert_eq!(selected.3, f._root.path().join("source.db"));
+    });
+
+    let mut wrong_role = f.value.clone();
+    wrong_role["history"] = json!({
+        "roundId": round_id,
+        "requestId": Uuid::new_v4(),
+        "targetDb": f._root.path().join("host.db"),
+    });
+    write(&f, &wrong_role);
+    with_env(|| {
+        let error = SetupProvision::load(&f.path, "dev-a").err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("source history config needs sourceTaskDb")
+        );
+    });
+}
+#[test]
+fn history_descriptor_does_not_require_current_data_grant_or_revive_setup() {
+    let f = fixture();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    for role in ["source", "target"] {
+        for issued in [100, now + 300_000] {
+            let mut value = f.value.clone();
+            value["rounds"][0]["role"] = json!(role);
+            value["rounds"][0]["issuedAtMs"] = json!(issued);
+            if role == "target" {
+                value["rounds"][0]["job"]["sourceDevice"] =
+                    json!(crate::fleet::protocol::device_digest("dev-b").unwrap());
+                value["rounds"][0]["job"]["targetDevice"] =
+                    json!(crate::fleet::protocol::device_digest("dev-a").unwrap());
+            }
+            let mut history =
+                json!({"roundId":value["rounds"][0]["id"],"requestId":Uuid::new_v4()});
+            history[if role == "source" {
+                "sourceTaskDb"
+            } else {
+                "targetDb"
+            }] = json!(f._root.path().join("history.db"));
+            value["history"] = history;
+            write(&f, &value);
+            let p = with_env(|| SetupProvision::load(&f.path, "dev-a")).unwrap();
+            let selected = p.history_round().unwrap().unwrap();
+            assert_eq!(
+                selected.1,
+                if role == "source" {
+                    RoleFile::Source
+                } else {
+                    RoleFile::Target
+                }
+            );
+            let original: JobSpec =
+                serde_json::from_value(value["rounds"][0]["job"].clone()).unwrap();
+            assert_eq!(selected.4.job.digest().unwrap(), original.digest().unwrap());
+            assert_eq!(
+                serde_json::to_value(&selected.4.job).unwrap(),
+                serde_json::to_value(&original).unwrap()
+            );
+            assert_eq!(selected.4.peer.device, "dev-b");
+            assert!(Arc::ptr_eq(&selected.4.identity, &p.store));
+            assert!(
+                p.rounds()
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("local setup time outside fixed grant lease")
+            );
+            assert!(!p.data_routes_requested());
+            assert!(p.transfer().is_none());
+            assert!(p.lease_clock.is_none());
+            assert!(!f._root.path().join("history.db").exists());
+        }
+    }
+}
+#[test]
+fn history_retry_config_requires_explicit_v2_bounded_fresh_attempts() {
+    let f = fixture();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let mut value = f.value.clone();
+    value["history"] = json!({"roundId":value["rounds"][0]["id"],"requestId":first,"sourceTaskDb":f._root.path().join("history.db"),"consumptionProof":true,"retry":{"requestIds":[first,second],"budgetMs":45000}});
+    write(&f, &value);
+    let provision = with_env(|| SetupProvision::load(&f.path, "dev-a")).unwrap();
+    let plan = provision.history_retry_plan().unwrap();
+    assert_eq!(plan.request_ids(), &[first, second]);
+    assert_eq!(plan.budget(), std::time::Duration::from_secs(45));
+    assert!(!f._root.path().join("history.db").exists());
+    for retry in [
+        json!({"requestIds":[first],"budgetMs":45000}),
+        json!({"requestIds":[first,second,Uuid::new_v4(),Uuid::new_v4()],"budgetMs":45000}),
+        json!({"requestIds":[first,first],"budgetMs":45000}),
+        json!({"requestIds":[first,Uuid::nil()],"budgetMs":45000}),
+        json!({"requestIds":[second,first],"budgetMs":45000}),
+        json!({"requestIds":[first,second],"budgetMs":0}),
+        json!({"requestIds":[first,second],"budgetMs":90001}),
+    ] {
+        let mut rejected = value.clone();
+        rejected["history"]["retry"] = retry;
+        write(&f, &rejected);
+        assert!(with_env(|| SetupProvision::load(&f.path, "dev-a")).is_err());
+        assert!(!f._root.path().join("history.db").exists());
+    }
+    value["history"]["consumptionProof"] = json!(false);
+    write(&f, &value);
+    let error = with_env(|| SetupProvision::load(&f.path, "dev-a"))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "history retry requires explicit v2 result acceptance"
+    );
+}
+
+#[test]
+fn history_config_rejects_data_lease_authority() {
+    let f = fixture();
+    let mut v = f.value.clone();
+    v["history"] = json!({"roundId":v["rounds"][0]["id"],"requestId":Uuid::new_v4(),"sourceTaskDb":f._root.path().join("history.db")});
+    v["leaseAuthority"] = json!({"kind":"singleOwnerSystemClock","uncertaintyMs":1});
+    write(&f, &v);
+    let error = with_env(|| SetupProvision::load(&f.path, "dev-a"))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "history-only configuration cannot import DATA lease authority"
+    );
+}
+#[test]
+fn history_config_rejects_data_routes_and_transfer_plans() {
+    let f = fixture();
+    for consumption_proof in [false, true] {
+        let mut history = f.value.clone();
+        history["history"] = json!({
+            "roundId": f.value["rounds"][0]["id"],
+            "requestId": Uuid::new_v4(),
+            "sourceTaskDb": f._root.path().join("source.db"),
+            "consumptionProof": consumption_proof,
+        });
+        write(&f, &history);
+        let provision = with_env(|| SetupProvision::load(&f.path, "dev-a")).unwrap();
+        assert_eq!(provision.history_consumption_proof(), consumption_proof);
+
+        for (data_routes, mcp) in [
+            (true, None),
+            (false, Some(false)),
+            (true, Some(false)),
+            (true, Some(true)),
+        ] {
+            let mut mixed = history.clone();
+            mixed["leaseAuthority"] = json!({"kind":"singleOwnerSystemClock","uncertaintyMs":1});
+            mixed["dataRoutes"] = json!(data_routes);
+            if let Some(mcp) = mcp {
+                mixed["transfer"] = json!({"windowChunks":2,"mcp":mcp});
+            }
+            write(&f, &mixed);
+            let error = with_env(|| SetupProvision::load(&f.path, "dev-a"))
+                .err()
+                .expect("mixed mode accepted");
+            assert_eq!(
+                error.to_string(),
+                "history-only configuration cannot enable DATA routes or transfer"
+            );
+        }
+    }
 }
 #[test]
 fn recovery_selection_is_local_bounded_and_role_specific() {
@@ -131,11 +327,19 @@ fn recovery_selection_is_local_bounded_and_role_specific() {
     assert!(recovery.validate(RoleFile::Source, &next).is_err());
     recovery.max_prefix_bytes = 2;
     assert!(recovery.validate(RoleFile::Target, &next).is_err());
+
+    let mut repeated = local_recovery_fixture(&f).1;
+    repeated.generation = 2;
+    assert!(repeated.validate(RoleFile::Source, &next).is_err());
+    repeated.lineage_id = Some(Uuid::new_v4());
+    assert!(repeated.validate(RoleFile::Source, &next).is_ok());
+    repeated.generation = i64::MAX as u64 + 1;
+    assert!(repeated.validate(RoleFile::Source, &next).is_err());
     recovery.max_prefix_bytes = (1u64 << 30) + 1;
     assert!(recovery.validate(RoleFile::Target, &next).is_err());
 }
 #[test]
-fn recovery_config_requires_explicit_transfer_and_rejects_mcp_shortcut() {
+fn recovery_config_requires_explicit_transfer_and_bounds_mcp_source() {
     let f = fixture();
     let (mut v, recovery, _) = local_recovery_fixture(&f);
     v["rounds"][0]["recovery"] =
@@ -154,6 +358,26 @@ fn recovery_config_requires_explicit_transfer_and_rejects_mcp_shortcut() {
         v["transfer"] = json!({"windowChunks":4,"mcp":true});
         write(&f, &v);
         assert!(SetupProvision::load(&f.path, "dev-a").is_err());
+        v["transfer"]["sourceTaskDb"] = json!(f._root.path().join("source-task.db"));
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            write(&f, &v);
+            let selected = SetupProvision::load(&f.path, "dev-a").unwrap();
+            assert!(selected.mcp_transfer_requested());
+            let mut mixed = v.clone();
+            mixed["rounds"]
+                .as_array_mut()
+                .unwrap()
+                .push(f.value["rounds"][0].clone());
+            write(&f, &mixed);
+            let error = SetupProvision::load(&f.path, "dev-a").err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("exactly one source recovery round"),
+                "{error:#}"
+            );
+        }
         v["transfer"]["mcp"] = json!(false);
         write(&f, &v);
         let provision = SetupProvision::load(&f.path, "dev-a").unwrap();
@@ -164,6 +388,36 @@ fn recovery_config_requires_explicit_transfer_and_rejects_mcp_shortcut() {
         );
     });
 }
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn mcp_target_recovery_cannot_become_a_source_task() {
+    let mut f = fixture();
+    f.value["rounds"][0]["role"] = json!("target");
+    let source = f.value["rounds"][0]["job"]["sourceDevice"].clone();
+    let target = f.value["rounds"][0]["job"]["targetDevice"].clone();
+    f.value["rounds"][0]["job"]["sourceDevice"] = target;
+    f.value["rounds"][0]["job"]["targetDevice"] = source;
+    let (mut v, recovery, _) = local_recovery_fixture(&f);
+    v["rounds"][0]["recovery"] = json!({"oldJob":recovery.old_job,"checkpoint":recovery.checkpoint,
+        "stoppedOwner":Uuid::new_v4(),"revision":3,"maxPrefixBytes":3});
+    v["leaseAuthority"] = json!({"kind":"singleOwnerSystemClock","uncertaintyMs":1});
+    v["dataRoutes"] = json!(true);
+    v["transfer"] = json!({"windowChunks":4,"hostDb":f._root.path().join("host.db"),"mcp":false});
+    with_env(|| {
+        write(&f, &v);
+        assert!(SetupProvision::load(&f.path, "dev-a").is_ok());
+        v["transfer"]["mcp"] = json!(true);
+        write(&f, &v);
+        let error = SetupProvision::load(&f.path, "dev-a").err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("exactly one source recovery round"),
+            "{error:#}"
+        );
+    });
+}
+
 #[test]
 fn checkpoint_opt_in_refuses_source_only_and_anonymous_modes() {
     let f = fixture();
@@ -174,6 +428,57 @@ fn checkpoint_opt_in_refuses_source_only_and_anonymous_modes() {
     with_env(|| {
         write(&f, &v);
         assert!(SetupProvision::load(&f.path, "dev-a").is_err());
+    });
+}
+#[test]
+fn checkpoint_opt_in_refuses_mixed_target_modes() {
+    let f = fixture();
+    let (_, mut recovery, _) = local_recovery_fixture(&f);
+    recovery.stopped_owner = Some(Uuid::new_v4());
+    recovery.revision = Some(3);
+    let mut v = f.value.clone();
+    v["dataRoutes"] = json!(true);
+    v["leaseAuthority"] = json!({"kind":"singleOwnerSystemClock","uncertaintyMs":1});
+    v["rounds"][0]["role"] = json!("target");
+    v["rounds"][0]["job"]["sourceDevice"] =
+        json!(crate::fleet::protocol::device_digest("dev-b").unwrap());
+    v["rounds"][0]["job"]["targetDevice"] =
+        json!(crate::fleet::protocol::device_digest("dev-a").unwrap());
+    v["rounds"][0]["job"]["transferId"] = json!(Uuid::new_v4());
+    v["rounds"][0]["job"]["fileId"] = json!(Uuid::new_v4());
+    v["rounds"][0]["job"]["idempotencyKey"] = json!("target-recovery");
+    v["rounds"][0]["recovery"] = json!({
+        "oldJob": recovery.old_job,
+        "checkpoint": recovery.checkpoint,
+        "stoppedOwner": recovery.stopped_owner,
+        "revision": recovery.revision,
+        "maxPrefixBytes": recovery.max_prefix_bytes,
+    });
+    let mut fresh = v["rounds"][0].clone();
+    fresh.as_object_mut().unwrap().remove("recovery");
+    fresh["id"] = json!(Uuid::new_v4());
+    fresh["job"]["transferId"] = json!(Uuid::new_v4());
+    fresh["job"]["fileId"] = json!(Uuid::new_v4());
+    fresh["job"]["idempotencyKey"] = json!("target-fresh");
+    fresh["sourceSession"] = json!(Uuid::new_v4());
+    fresh["targetSession"] = json!(Uuid::new_v4());
+    fresh["authorizationId"] = json!(Uuid::new_v4());
+    fresh["keyEpoch"] = json!(Uuid::new_v4());
+    v["rounds"] = json!([v["rounds"][0].clone(), fresh]);
+    v["transfer"] = json!({
+        "windowChunks": 4,
+        "hostDb": f._root.path().join("host.db"),
+        "retainedCheckpointBytes": 65536,
+    });
+    with_env(|| {
+        write(&f, &v);
+        let error = SetupProvision::load(&f.path, "dev-a").err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot mix fresh and recovery target rounds"),
+            "{error:#}"
+        );
     });
 }
 #[test]
@@ -540,7 +845,21 @@ fn data_route_configuration_is_explicit_and_requires_local_lease_authority() {
             SetupProvision::load(&f.path, "dev-a").is_err(),
             "host db must be absolute"
         );
+        z["transfer"]["sourceTaskDb"] = json!("relative.db");
+        write(&f, &z);
+        assert!(
+            SetupProvision::load(&f.path, "dev-a").is_err(),
+            "source task db must be absolute"
+        );
         z["transfer"]["hostDb"] = json!(f._root.path().join("host.db"));
+        z["transfer"]["sourceTaskDb"] = json!(f._root.path().join("host.db"));
+        write(&f, &z);
+        assert!(
+            SetupProvision::load(&f.path, "dev-a").is_err(),
+            "source task db must differ from host db"
+        );
+        z["transfer"]["sourceTaskDb"] = json!(f._root.path().join("source-task.db"));
+        z["transfer"]["mcp"] = json!(true);
         z["rounds"][0]["issuedAtMs"] = json!(z["rounds"][0]["issuedAtMs"].as_u64().unwrap() - 5000);
         z["leaseAuthority"] = json!({"kind":"singleOwnerSystemClock","uncertaintyMs":100});
         write(&f, &z);
@@ -609,6 +928,13 @@ fn linux_target_requires_explicit_anonymous_stage_and_rejects_replace() {
         v["transfer"] = json!({"windowChunks":4,"hostDb":f._root.path().join("host.db")});
         write(&f, &v);
         assert!(SetupProvision::load(&f.path, "dev-a").is_err());
+        v["transfer"]["retainedCheckpointBytes"] = json!(65536);
+        write(&f, &v);
+        assert!(
+            SetupProvision::load(&f.path, "dev-a").is_ok(),
+            "Linux named retained-stage target requires explicit checkpoint opt-in"
+        );
+        v["transfer"]["retainedCheckpointBytes"] = serde_json::Value::Null;
         v["transfer"]["linuxAnonymousStage"] = json!(true);
         write(&f, &v);
         assert!(
@@ -713,4 +1039,39 @@ fn parent_creation_config_is_target_only_scoped_and_has_no_load_side_effects() {
         }
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     });
+}
+
+#[test]
+fn explicit_history_mcp_needs_source_v2_retry_and_never_creates_database() {
+    let f = fixture();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let mut v = f.value.clone();
+    v["history"] = json!({"mcp":true,"roundId":v["rounds"][0]["id"],"requestId":first,"sourceTaskDb":f._root.path().join("not-created.db"),"consumptionProof":true,"retry":{"requestIds":[first,second],"budgetMs":45000}});
+    write(&f, &v);
+    let p = with_env(|| SetupProvision::load(&f.path, "dev-a")).unwrap();
+    assert!(p.mcp_history_requested());
+    assert!(!p.mcp_transfer_requested());
+    assert!(!f._root.path().join("not-created.db").exists());
+    for kind in 0..3 {
+        let mut bad = v.clone();
+        if kind == 0 {
+            bad["history"].as_object_mut().unwrap().remove("retry");
+        }
+        if kind == 1 {
+            bad["history"]["consumptionProof"] = json!(false);
+        }
+        if kind == 2 {
+            bad["rounds"][0]["role"] = json!("target");
+            let d = bad["history"]
+                .as_object_mut()
+                .unwrap()
+                .remove("sourceTaskDb")
+                .unwrap();
+            bad["history"]["targetDb"] = d;
+        }
+        write(&f, &bad);
+        assert!(with_env(|| SetupProvision::load(&f.path, "dev-a")).is_err());
+        assert!(!f._root.path().join("not-created.db").exists());
+    }
 }

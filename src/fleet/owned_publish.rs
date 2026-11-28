@@ -158,10 +158,10 @@ impl<'h, 'r> CommitCandidate<'h, 'r> {
                 self.snapshot()
                     .stage()
                     .and_then(|r| r.allocation())
-                    .is_some_and(|a| a.is_anonymous())
+                    .is_some()
                     && (!self.snapshot().job().overwrite
                         || self.snapshot().job().pre_image_sha256.is_some()),
-                "Linux publication requires the explicit anonymous owner and a replacement pre-image"
+                "Linux publication requires a bound stage and replacement pre-image"
             );
             let host = self.inner.inner.operation.host;
             let _gate = host
@@ -257,28 +257,66 @@ impl<'h, 'r> CommitCandidate<'h, 'r> {
                     ensure!(bytes > 0, "authorized pre-image is empty");
                     #[cfg(windows)]
                     rename_replace(&self.inner.inner.file, &dest)?;
-                    // Linux: the anonymous stage cannot be renamed by path. Link it
-                    // once under a job-derived reserved name, then rename that name
-                    // over the destination. A failure after the link leaves the
-                    // reserved name behind and keeps every obligation.
                     #[cfg(target_os = "linux")]
-                    crate::fleet::linux_stage::replace(
-                        &self.inner.inner.file,
-                        &guard,
-                        dest.file_name().context("target name missing")?,
-                        &crate::fleet::linux_stage::replace_temporary(
-                            &self.snapshot().job().digest()?,
-                        ),
-                    )?;
+                    {
+                        let allocation = s
+                            .stage()
+                            .and_then(|r| r.allocation())
+                            .context("publication allocation missing")?;
+                        if allocation.is_anonymous() {
+                            // Anonymous O_TMPFILE stages have no pathname; link once
+                            // under a job-derived name, then atomically replace.
+                            crate::fleet::linux_stage::replace(
+                                &self.inner.inner.file,
+                                &guard,
+                                dest.file_name().context("target name missing")?,
+                                &crate::fleet::linux_stage::replace_temporary(
+                                    &self.snapshot().job().digest()?,
+                                ),
+                            )?;
+                        } else {
+                            crate::fleet::linux_stage::publish_named(
+                                &self.inner.inner.file,
+                                &guard,
+                                s.stage()
+                                    .context("publication stage missing")?
+                                    .path()
+                                    .file_name()
+                                    .context("named stage filename missing")?,
+                                dest.file_name().context("target name missing")?,
+                                true,
+                            )?;
+                        }
+                    }
                 } else {
                     #[cfg(windows)]
                     rename_exact(&self.inner.inner.file, &dest)?;
                     #[cfg(target_os = "linux")]
-                    crate::fleet::linux_stage::publish(
-                        &self.inner.inner.file,
-                        &guard,
-                        dest.file_name().context("target name missing")?,
-                    )?;
+                    {
+                        let allocation = s
+                            .stage()
+                            .and_then(|r| r.allocation())
+                            .context("publication allocation missing")?;
+                        if allocation.is_anonymous() {
+                            crate::fleet::linux_stage::publish(
+                                &self.inner.inner.file,
+                                &guard,
+                                dest.file_name().context("target name missing")?,
+                            )?;
+                        } else {
+                            crate::fleet::linux_stage::publish_named(
+                                &self.inner.inner.file,
+                                &guard,
+                                s.stage()
+                                    .context("publication stage missing")?
+                                    .path()
+                                    .file_name()
+                                    .context("named stage filename missing")?,
+                                dest.file_name().context("target name missing")?,
+                                false,
+                            )?;
+                        }
+                    }
                 }
                 self.inner.inner.published = true;
                 self.inner.inner.records.receive_admission()?;

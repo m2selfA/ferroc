@@ -52,6 +52,10 @@ impl Runtime {
             .map_err(|_| anyhow::anyhow!("Runtime fleet registration poisoned"))?;
         ensure!(!state.stopped, "Runtime fleet lifecycle stopped");
         ensure!(self.policy.allow_transfers, "transfers disabled");
+        ensure!(
+            state.history_mcp.is_none(),
+            "Runtime has query-only history MCP"
+        );
         ensure!(state.tasks.is_none(), "Runtime already has fleet tasks");
         let tasks = crate::fleet::transfer_tasks::TransferTasks::new(capacity)?;
         state.tasks = Some(tasks.clone());
@@ -82,6 +86,10 @@ impl Runtime {
             .map_err(|_| anyhow::anyhow!("Runtime fleet registration poisoned"))?;
         ensure!(!state.stopped, "Runtime fleet lifecycle stopped");
         ensure!(self.policy.allow_transfers, "transfers disabled");
+        ensure!(
+            state.history_mcp.is_none(),
+            "Runtime already has history MCP"
+        );
         ensure!(state.mcp.is_none(), "Runtime already has fleet MCP");
         ensure!(state.tasks.is_none(), "Runtime already has fleet tasks");
         // Keep the short attachment cut through construction: shutdown cannot
@@ -103,6 +111,42 @@ impl Runtime {
             .mcp
             .clone())
     }
+    /// Explicit local-only history operation. Configuration supplies authority;
+    /// no query is started by attachment or catalog/readback.
+    #[cfg(feature = "fleet-core")]
+    pub fn open_fleet_history_mcp(
+        self: &Arc<Self>,
+        provision: Arc<crate::fleet::setup_config::SetupProvision>,
+        credentials: Arc<crate::transport::Credentials>,
+    ) -> Result<()> {
+        let mut state = self.fleet_history_guard()?;
+        ensure!(
+            state.history_mcp.is_none(),
+            "Runtime already has history MCP"
+        );
+        ensure!(
+            state.mcp.is_none()
+                && state.tasks.is_none()
+                && !state.attached
+                && state.setup.upgrade().is_none(),
+            "history MCP requires a query-only Runtime"
+        );
+        let history = crate::fleet::history_mcp::HistoryMcp::open(self, provision, credentials)?;
+        state.history_mcp = Some(history);
+        Ok(())
+    }
+    #[cfg(feature = "fleet-core")]
+    pub(crate) fn fleet_history_mcp(
+        &self,
+    ) -> Result<Option<Arc<crate::fleet::history_mcp::HistoryMcp>>> {
+        Ok(self
+            .fleet_hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Runtime fleet registration poisoned"))?
+            .history_mcp
+            .clone())
+    }
+
     /// Explicit configured agent setup scope. Stock agent/CLI/MCP do not call
     /// this. Replacing a scope requires the old one to be closed AND drained.
     #[cfg(feature = "fleet-core")]
@@ -136,6 +180,99 @@ impl Runtime {
             .setup
             .upgrade()
             .map(crate::fleet::setup_agent::SetupBackend::from_control))
+    }
+
+    /// Native LOCAL admission into this Runtime's current configured connection.
+    /// The caller independently approves the exact NEW job and its initial clock.
+    /// No request/wire DTO can invoke this method, and no target consent is inferred.
+    #[cfg(feature = "fleet-core")]
+    pub fn approve_fleet_fresh_round(
+        self: &Arc<Self>,
+        id: uuid::Uuid,
+        role: crate::fleet::setup_config::RoleFile,
+        proposal: crate::fleet::job::ValidatedGrant,
+        clock: crate::fleet::setup_lease::ApprovedLocalClock,
+    ) -> Result<crate::fleet::local_rounds::LocalRoundAdmission> {
+        let state = self.fleet_source_guard()?;
+        let rounds = state
+            .local_rounds
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("no current configured setup connection"))?;
+        if role == crate::fleet::setup_config::RoleFile::Source {
+            ensure!(
+                state
+                    .mcp
+                    .as_ref()
+                    .is_some_and(|m| Arc::ptr_eq(&m.rounds, &rounds)),
+                "native source needs this Runtime's same MCP round registry"
+            );
+            state
+                .mcp
+                .as_ref()
+                .expect("checked MCP attachment")
+                .check_native_source_admission(&proposal)?;
+        }
+        let _gate = self
+            .fs_gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("filesystem gate poisoned"))?;
+        rounds.approve(self, id, role, proposal, clock)
+    }
+    #[cfg(feature = "fleet-core")]
+    pub(crate) fn bind_fleet_local_rounds(
+        self: &Arc<Self>,
+        provision: &crate::fleet::setup_config::SetupProvision,
+        scope: uuid::Uuid,
+        origin: &str,
+    ) -> Result<(
+        crate::fleet::local_rounds::LocalRoundSession,
+        tokio::sync::mpsc::Receiver<crate::fleet::local_rounds::LocalActivation>,
+    )> {
+        let mut state = self.fleet_source_guard()?;
+        let rounds = provision.local_round_registry();
+        if let Some(mcp) = &state.mcp {
+            ensure!(
+                Arc::ptr_eq(&mcp.rounds, &rounds),
+                "setup and MCP use different local round registries"
+            );
+        }
+        if let Some(previous) = state.local_rounds.upgrade()
+            && !Arc::ptr_eq(&previous, &rounds)
+        {
+            ensure!(
+                !previous.has_session()?,
+                "previous local round scope still active"
+            );
+        }
+        let session = rounds.bind(self, scope, origin)?;
+        state.local_rounds = Arc::downgrade(&rounds);
+        Ok(session)
+    }
+
+    #[cfg(feature = "fleet-core")]
+    pub(crate) fn check_fleet_local_activation(
+        self: &Arc<Self>,
+        command: &crate::fleet::local_rounds::LocalActivation,
+    ) -> Result<crate::fleet::setup_agent::LocalSetupApproval> {
+        let _cut = self.fleet_source_guard()?;
+        let _gate = self
+            .fs_gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("filesystem gate poisoned"))?;
+        command.check_under_gate(self)
+    }
+    #[cfg(feature = "fleet-core")]
+    pub(crate) fn finish_fleet_local_activation(
+        self: &Arc<Self>,
+        command: &crate::fleet::local_rounds::LocalActivation,
+        result: Result<crate::fleet::local_rounds::LocalRoundActivation>,
+    ) -> Result<crate::fleet::local_rounds::LocalRoundActivation> {
+        let _cut = self.fleet_source_guard()?;
+        let _gate = self
+            .fs_gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("filesystem gate poisoned"))?;
+        command.finish_under_gate(self, result)
     }
 
     /// Consume this round's proof using an independently approved LOCAL anchor.
@@ -207,6 +344,64 @@ impl Runtime {
             now_ms,
         )
     }
+    /// Explicit native query-only scope. No DATA lease, new tool or implicit
+    /// network capability. It may observe old jobs with transfers disabled.
+    #[cfg(feature = "fleet-core")]
+    pub fn open_fleet_history_queries(
+        self: &Arc<Self>,
+        identity: Arc<crate::fleet::identity::IdentityStore>,
+        peer: crate::fleet::history_query::HistoryQueryPeer,
+    ) -> Result<crate::fleet::history_query::HistoryQueryScope> {
+        let mut state = self.fleet_history_guard()?;
+        if let Some(old) = state.history_queries.upgrade() {
+            ensure!(old.retired()?, "previous history query scope still active");
+        }
+        let _gate = self
+            .fs_gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("filesystem gate poisoned"))?;
+        let scope = crate::fleet::history_query::HistoryQueryScope::create(
+            self,
+            self.fs_gate.clone(),
+            identity,
+            peer,
+        )?;
+        state.history_queries = scope.control();
+        Ok(scope)
+    }
+
+    /// Explicit native adapter for an already approved query scope. Stock
+    /// agent/relay/MCP do not install or advertise this connection backend.
+    #[cfg(feature = "fleet-core")]
+    pub fn open_fleet_history_backend(
+        self: &Arc<Self>,
+        scope: crate::fleet::history_query::HistoryQueryScope,
+    ) -> Result<(
+        crate::fleet::history_query_backend::HistoryQueryBackend,
+        crate::fleet::history_query_backend::HistoryQueryOutbox,
+    )> {
+        let mut state = self.fleet_history_guard()?;
+        let actual = state
+            .history_queries
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("history query scope not registered"))?;
+        let selected = scope
+            .control()
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("history query scope gone"))?;
+        ensure!(
+            Arc::ptr_eq(&actual, &selected),
+            "history backend scope is not this Runtime's original attachment"
+        );
+        if let Some(previous) = state.history_backend.upgrade() {
+            ensure!(previous.retired()?, "previous history backend not drained");
+        }
+        let (backend, outbox) =
+            crate::fleet::history_query_backend::HistoryQueryBackend::create(self, scope)?;
+        state.history_backend = backend.control();
+        Ok((backend, outbox))
+    }
+
     /// Candidate one-shot setup; only the local source identity/ephemeral is held.
     #[cfg(feature = "fleet-core")]
     pub fn begin_fleet_setup<'a>(
@@ -367,8 +562,26 @@ impl Runtime {
             .map_err(|_| anyhow::anyhow!("Runtime fleet registration poisoned"))?;
         ensure!(!state.stopped, "Runtime fleet lifecycle stopped");
         ensure!(self.policy.allow_transfers, "transfers disabled");
+        ensure!(
+            state.history_mcp.is_none(),
+            "Runtime has query-only history MCP"
+        );
         Ok(state)
     }
+    // Query-only native approval has its own explicit opt-in. Reusing the
+    // transfer guard would incorrectly block read-only history when DATA is off.
+    #[cfg(feature = "fleet-core")]
+    pub(crate) fn fleet_history_guard(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, crate::fleet::host::HostRegistration>> {
+        let state = self
+            .fleet_hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Runtime fleet registration poisoned"))?;
+        ensure!(!state.stopped, "Runtime fleet lifecycle stopped");
+        Ok(state)
+    }
+
     /// Explicit experimental LOCAL host attachment, default paused. Configured
     /// target pumps invoke it; the borrow pins this Runtime/policy lifetime and
     /// the host reuses the actual filesystem gate; callers cannot substitute one.
@@ -389,6 +602,10 @@ impl Runtime {
             .lock()
             .map_err(|_| anyhow::anyhow!("Runtime fleet registration poisoned"))?;
         ensure!(!state.stopped, "Runtime fleet lifecycle stopped");
+        ensure!(
+            state.history_mcp.is_none(),
+            "Runtime has query-only history MCP"
+        );
         ensure!(!state.attached, "Runtime already has a fleet host");
         Ok(state)
     }
@@ -411,26 +628,52 @@ impl Runtime {
         // Registry -> short host/task control locks only. Never hold registry,
         // fs_gate or a database across await. Accepted construction completes
         // before this cut; no new source/host/task attachment can pass it.
-        let (tasks, setup, control) = tokio::task::spawn_blocking(move || {
-            let mut state = registry
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Runtime fleet registration poisoned"))?;
-            state.stopped = true;
-            let tasks = state.tasks.clone();
-            let control = state.control.upgrade();
-            let setup = state.setup.upgrade();
-            // Attempt both stops even if one control is poisoned. This phase
-            // signals task cancellation before any asynchronous drain, so a
-            // dropped shutdown observer cannot reopen admission or strand work.
-            let host_stop = control.as_ref().map(|c| c.stop_admission()).transpose();
-            let task_stop = tasks.as_ref().map(|t| t.stop_admission()).transpose();
-            let setup_stop = setup.as_ref().map(|s| s.stop_admission()).transpose();
-            host_stop?;
-            task_stop?;
-            setup_stop?;
-            Ok::<_, anyhow::Error>((tasks, setup, control))
-        })
-        .await??;
+        let (tasks, setup, control, queries, history_backend, history_mcp) =
+            tokio::task::spawn_blocking(move || {
+                let mut state = registry
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Runtime fleet registration poisoned"))?;
+                state.stopped = true;
+                let tasks = state.tasks.clone();
+                let control = state.control.upgrade();
+                let setup = state.setup.upgrade();
+                let queries = state.history_queries.upgrade();
+                let history_backend = state.history_backend.upgrade();
+                let history_mcp = state.history_mcp.clone();
+                // Attempt all stops even if one control is poisoned. This phase
+                // signals task cancellation before any asynchronous drain, so a
+                // dropped shutdown observer cannot reopen admission or strand work.
+                let history_mcp_stop = history_mcp.as_ref().map(|m| m.stop_admission()).transpose();
+                let history_stop = history_backend
+                    .as_ref()
+                    .map(|b| b.stop_admission())
+                    .transpose();
+                let queries_stop = queries.as_ref().map(|q| q.stop_admission()).transpose();
+                let host_stop = control.as_ref().map(|c| c.stop_admission()).transpose();
+                let task_stop = tasks.as_ref().map(|t| t.stop_admission()).transpose();
+                let setup_stop = setup.as_ref().map(|s| s.stop_admission()).transpose();
+                let rounds_stop = state
+                    .local_rounds
+                    .upgrade()
+                    .map(|r| r.stop_admission())
+                    .transpose();
+                host_stop?;
+                task_stop?;
+                setup_stop?;
+                rounds_stop?;
+                queries_stop?;
+                history_stop?;
+                history_mcp_stop?;
+                Ok::<_, anyhow::Error>((
+                    tasks,
+                    setup,
+                    control,
+                    queries,
+                    history_backend,
+                    history_mcp,
+                ))
+            })
+            .await??;
         // A task can own an idle receiver/candidate. Drop that future FIRST,
         // otherwise waiting on the host Operation here would deadlock.
         if let Some(setup) = setup {
@@ -438,6 +681,15 @@ impl Runtime {
         }
         if let Some(tasks) = tasks {
             tasks.shutdown().await?;
+        }
+        if let Some(history) = history_mcp {
+            history.drain().await?;
+        }
+        if let Some(backend) = history_backend {
+            backend.drain().await?;
+        }
+        if let Some(queries) = queries {
+            tokio::task::spawn_blocking(move || queries.stop_and_drain()).await??;
         }
         if let Some(control) = control {
             tokio::task::spawn_blocking(move || control.stop_and_drain()).await??;
@@ -528,15 +780,42 @@ impl Runtime {
                 .await?
             }
             #[cfg(feature = "fleet-core")]
+            "transfer_reconcile" => {
+                let history = self.fleet_history_mcp()?.ok_or_else(|| {
+                    anyhow::anyhow!("history reconciliation is not enabled locally")
+                })?;
+                history.call(args).await
+            }
+            #[cfg(feature = "fleet-core")]
             "send_file" | "sync_dir" | "transfer_get" | "transfer_cancel" => {
                 let mcp = self.fleet_mcp()?.ok_or_else(|| {
                     anyhow::anyhow!("fleet transfer tools are not enabled locally")
                 })?;
                 match tool {
                     "send_file" => {
-                        let round = uuid::Uuid::parse_str(string(&args, "roundId")?)?;
-                        let budget = integer(&args, "timeoutMs", 300_000, 1, 300_000)? as u64;
-                        let id = mcp.send_file(round, std::time::Duration::from_millis(budget))?;
+                        let has_round = args.get("roundId").is_some();
+                        let has_explicit = [
+                            "sourceDeviceId",
+                            "targetDeviceId",
+                            "sourcePath",
+                            "destinationPath",
+                            "idempotencyKey",
+                        ]
+                        .iter()
+                        .any(|key| args.get(*key).is_some());
+                        ensure!(
+                            !(has_round && has_explicit),
+                            "send_file requires either roundId or explicit request fields, not both"
+                        );
+                        let id = if has_round {
+                            let round = uuid::Uuid::parse_str(string(&args, "roundId")?)?;
+                            let budget = integer(&args, "timeoutMs", 300_000, 1, 300_000)? as u64;
+                            mcp.send_file(round, std::time::Duration::from_millis(budget))?
+                        } else {
+                            let request: crate::fleet::mcp_transfer::TransferRequest =
+                                serde_json::from_value(args.clone())?;
+                            mcp.send_file_request(request)?
+                        };
                         Ok(json!({"taskId": id, "status": "queued"}))
                     }
                     "sync_dir" => {
@@ -558,8 +837,43 @@ impl Runtime {
                         Ok(json!({"taskIds": ids, "status": "queued"}))
                     }
                     "transfer_get" => {
-                        let id = uuid::Uuid::parse_str(string(&args, "taskId")?)?;
-                        Ok(serde_json::to_value(mcp.get(id)?)?)
+                        if args.get("historyRequestId").is_some() {
+                            ensure!(
+                                args.as_object().is_some_and(|values| values.len() == 1),
+                                "historyRequestId must be the only transfer_get argument"
+                            );
+                            let request_id =
+                                uuid::Uuid::parse_str(string(&args, "historyRequestId")?)?;
+                            let report = tokio::task::spawn_blocking(move || {
+                                mcp.read_remote_history_report(request_id)
+                            })
+                            .await??;
+                            return Ok(json!({
+                                "observationScope": "sourceRemoteHistory",
+                                "requestId": request_id,
+                                "report": report,
+                            }));
+                        }
+                        let has_task_id = args.get("taskId").is_some();
+                        let has_job_keys =
+                            args.get("transferId").is_some() || args.get("fileId").is_some();
+                        ensure!(
+                            has_task_id ^ has_job_keys,
+                            "transfer_get requires taskId or transferId+fileId"
+                        );
+                        let snapshot = if has_task_id {
+                            let id = uuid::Uuid::parse_str(string(&args, "taskId")?)?;
+                            mcp.get(id)?
+                        } else {
+                            ensure!(
+                                args.get("transferId").is_some() && args.get("fileId").is_some(),
+                                "transfer_get requires both transferId and fileId"
+                            );
+                            let transfer_id = uuid::Uuid::parse_str(string(&args, "transferId")?)?;
+                            let file_id = uuid::Uuid::parse_str(string(&args, "fileId")?)?;
+                            mcp.get_by_job(transfer_id, file_id)?
+                        };
+                        Ok(serde_json::to_value(snapshot)?)
                     }
                     "transfer_cancel" => {
                         // Exactly one of taskId / roundId / rounds. A round id
@@ -650,6 +964,9 @@ impl Runtime {
         let mut base = tools();
         if self.fleet_mcp()?.is_some() {
             base.extend(crate::fleet::mcp_transfer::tool_definitions());
+        }
+        if self.fleet_history_mcp()?.is_some() {
+            base.push(crate::fleet::history_mcp::tool_definition());
         }
         Ok(base)
     }

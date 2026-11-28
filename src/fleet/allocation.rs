@@ -122,17 +122,27 @@ fn absent(path: &Path) -> Result<()> {
     }
 }
 pub(super) fn parent(policy: &Policy, s: &Snapshot) -> Result<(PathBuf, File, String)> {
+    ensure!(policy.allow_transfers, "transfers disabled by local policy");
     parent_checked(policy, s, true)
 }
 pub(super) fn published_parent(policy: &Policy, s: &Snapshot) -> Result<(PathBuf, File, String)> {
+    ensure!(policy.allow_transfers, "transfers disabled by local policy");
     parent_checked(policy, s, false)
+}
+/// Pure LOCAL path/parent observation for an existing retained obligation.
+/// This returns no writer/publication capability; callers must hold the native
+/// fence and independently recheck the original stage object and row.
+pub(super) fn observe_retained_parent(
+    policy: &Policy,
+    s: &Snapshot,
+) -> Result<(PathBuf, File, String)> {
+    parent_checked(policy, s, true)
 }
 fn parent_checked(
     policy: &Policy,
     s: &Snapshot,
     require_absent: bool,
 ) -> Result<(PathBuf, File, String)> {
-    ensure!(policy.allow_transfers, "transfers disabled by local policy");
     let input = Path::new(&s.job().destination_path);
     local_path(input)?;
     let original = open_private(input.parent().context("destination parent missing")?, true)?;

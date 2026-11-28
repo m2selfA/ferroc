@@ -49,6 +49,7 @@ fn clean_database_reports_no_obligation_and_no_authority() {
         InventoryArgs {
             db: db.clone(),
             root: vec![root.clone()],
+            ..Default::default()
         },
     )
     .unwrap();
@@ -71,6 +72,7 @@ fn read_only_view_works_with_transfers_disabled() {
         InventoryArgs {
             db,
             root: vec![root],
+            ..Default::default()
         },
     )
     .unwrap();
@@ -94,6 +96,7 @@ fn staged_obligation_is_reported_with_its_bytes_and_phase() {
         InventoryArgs {
             db: db.clone(),
             root: vec![root.clone()],
+            ..Default::default()
         },
     )
     .unwrap();
@@ -119,6 +122,7 @@ fn relative_paths_are_refused_before_any_database_access() {
         InventoryArgs {
             db: PathBuf::from("relay.db"),
             root: vec![root.clone()],
+            ..Default::default()
         },
     )
     .unwrap_err();
@@ -128,8 +132,151 @@ fn relative_paths_are_refused_before_any_database_access() {
         InventoryArgs {
             db,
             root: vec![PathBuf::from("private")],
+            ..Default::default()
         },
     )
     .unwrap_err();
     assert!(format!("{error:#}").contains("absolute"), "{error:#}");
+}
+#[test]
+fn recovery_draft_flags_require_all_selectors_before_database_access() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        inventory: InventoryArgs,
+    }
+    let (_t, root, db, runtime) = fixture();
+    let digest = "0".repeat(64);
+    let base = vec![
+        "inventory".to_owned(),
+        "--db".into(),
+        db.to_string_lossy().into(),
+        "--root".into(),
+        root.to_string_lossy().into(),
+    ];
+    for tail in [
+        vec!["--recovery-draft".to_owned(), digest.clone()],
+        vec!["--expected-owner".into(), uuid::Uuid::new_v4().to_string()],
+        vec!["--max-prefix-bytes".into(), "8".into()],
+    ] {
+        let mut args = base.clone();
+        args.extend(tail);
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+    assert!(
+        run(
+            &runtime,
+            InventoryArgs {
+                db,
+                root: vec![root],
+                expected_owner: Some(uuid::Uuid::new_v4()),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}
+#[test]
+fn malformed_draft_digest_and_budget_refuse_before_opening_database() {
+    let (_t, root, _, runtime) = fixture();
+    let missing = root.join("never-created.db");
+    for digest in ["é".repeat(32), "z".repeat(64), "0".repeat(63)] {
+        let error = run(
+            &runtime,
+            InventoryArgs {
+                db: missing.clone(),
+                root: vec![root.clone()],
+                recovery_draft: Some(digest),
+                expected_owner: Some(uuid::Uuid::new_v4()),
+                expected_revision: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("ASCII hex"));
+        assert!(!missing.exists());
+    }
+    let error = run(
+        &runtime,
+        InventoryArgs {
+            db: missing.clone(),
+            root: vec![root],
+            recovery_draft: Some("0".repeat(64)),
+            expected_owner: Some(uuid::Uuid::new_v4()),
+            expected_revision: Some(1),
+            max_prefix_bytes: Some((1u64 << 30) + 1),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("budget"));
+    assert!(!missing.exists());
+}
+
+#[test]
+fn next_proposal_flags_require_explicit_lineage_and_time_without_fallback() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: InventoryArgs,
+    }
+    let (_t, root, db, _runtime) = fixture();
+    let base = vec![
+        "inventory".to_string(),
+        "--db".into(),
+        db.to_string_lossy().into(),
+        "--root".into(),
+        root.to_string_lossy().into(),
+        "--recovery-draft".into(),
+        "0".repeat(64),
+        "--expected-owner".into(),
+        uuid::Uuid::new_v4().to_string(),
+        "--expected-revision".into(),
+        "1".into(),
+    ];
+    for suffix in [
+        vec!["--propose-next".to_string()],
+        vec!["--next-duration-ms".into(), "300000".into()],
+        vec!["--lineage-id".into(), uuid::Uuid::new_v4().to_string()],
+    ] {
+        let mut args = base.clone();
+        args.extend(suffix);
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+}
+#[test]
+fn next_proposal_invalid_time_or_lineage_refuses_before_database_open() {
+    let (_t, root, _db, runtime) = fixture();
+    let missing = root.join("never-created-next.db");
+    for (lineage, generation, issued, duration, chunk) in [
+        (uuid::Uuid::nil(), 1, 100000, 300000, 65536),
+        (uuid::Uuid::new_v4(), 0, 100000, 300000, 65536),
+        (uuid::Uuid::new_v4(), 1, 0, 300000, 65536),
+        (uuid::Uuid::new_v4(), 1, 100000, 300001, 65536),
+        (uuid::Uuid::new_v4(), 1, u64::MAX, 300000, 65536),
+        (uuid::Uuid::new_v4(), 1, 100000, 300000, 0),
+    ] {
+        let error = run(
+            &runtime,
+            InventoryArgs {
+                db: missing.clone(),
+                root: vec![root.clone()],
+                recovery_draft: Some("0".repeat(64)),
+                expected_owner: Some(uuid::Uuid::new_v4()),
+                expected_revision: Some(1),
+                propose_next: true,
+                lineage_id: Some(lineage),
+                generation: Some(generation),
+                next_issued_at_ms: Some(issued),
+                next_duration_ms: Some(duration),
+                next_chunk_bytes: Some(chunk),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("next proposal"), "{error:#}");
+        assert!(!missing.exists());
+    }
 }

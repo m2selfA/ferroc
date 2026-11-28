@@ -254,7 +254,7 @@ impl SetupLease {
     /// Move the SAME authenticated records into the EXISTING target receiver on
     /// the SAME Runtime that owns the host. Host admission still revalidates the
     /// job, target policy, database fence, stage and lease; this is not publish.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn into_receiver<'h, 'r>(
         mut self,
         host: &'h crate::fleet::host::FleetHost<'r>,

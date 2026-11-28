@@ -32,19 +32,31 @@ jobs:
       - name: Check and test
         shell: pwsh
         run: |
-          cargo fmt --all -- --check
-          if ($LASTEXITCODE -ne 0) { throw 'fmt failed' }
-          cargo clippy --locked --all-features --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
-          cargo test --locked --all-features --all-targets
-          if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
-          python -B -m unittest discover -s scripts/tests -v
-          if ($LASTEXITCODE -ne 0) { throw 'CI verifier tests failed' }
-      - name: Build CLI and GUI, verify resources, package
+          python -B scripts/verify.py --target x86_64-pc-windows-msvc --output artifacts/verify-ci-windows
+          if ($LASTEXITCODE -ne 0) { throw 'shared native verification failed' }
+      - name: Verify default and GUI-only feature combinations
         shell: pwsh
         run: |
-          cargo build --locked --release --features gui --bins
-          if ($LASTEXITCODE -ne 0) { throw 'release build failed' }
+          $defaultTarget = Join-Path $env:RUNNER_TEMP 'ferroc-default-target'
+          $env:CARGO_TARGET_DIR = $defaultTarget
+          cargo build --locked --release --no-default-features --bin ferroc
+          if ($LASTEXITCODE -ne 0) { throw 'default release build failed' }
+          $defaultHelp = & (Join-Path $defaultTarget 'release/ferroc.exe') --help | Out-String
+          if ($defaultHelp -match 'fleet-inventory') { throw 'default build unexpectedly exposes fleet commands' }
+          Remove-Item Env:CARGO_TARGET_DIR
+          cargo check --locked --release --features gui --bin ferroc-gui
+          if ($LASTEXITCODE -ne 0) { throw 'GUI-only release check failed' }
+      - name: Build fleet-enabled CLI and GUI, verify resources, package
+        shell: pwsh
+        run: |
+          cargo build --locked --release --features gui,fleet-core --bins
+          if ($LASTEXITCODE -ne 0) { throw 'fleet release build failed' }
+          $fleetHelp = & ./target/release/ferroc.exe --help | Out-String
+          foreach ($command in @('fleet', 'fleet-dir', 'fleet-inventory', 'fleet-release')) {
+            if ($fleetHelp -notmatch [regex]::Escape($command)) { throw "fleet command missing: $command" }
+          }
+          $stockTools = & ./target/release/ferroc.exe tools | Out-String
+          if ($stockTools -match '"name"\s*:\s*"send_file"') { throw 'fleet MCP tools auto-attached to stock runtime' }
           New-Item -ItemType Directory -Force dist | Out-Null
           $stage = Join-Path $env:RUNNER_TEMP 'ferroc-windows-x86_64'
           New-Item -ItemType Directory -Path "$stage/docs/licenses" | Out-Null
@@ -59,7 +71,7 @@ jobs:
           Copy-Item docs/licenses/windui-LICENSE-MIT "$stage/docs/licenses"
           @{
             commit = (git rev-parse HEAD); tag = $env:GITHUB_REF_NAME
-            target = 'x86_64-pc-windows-msvc'; rustc = (rustc --version)
+            target = 'x86_64-pc-windows-msvc'; features = 'gui,fleet-core'; rustc = (rustc --version)
             binaries = @{
               'ferroc.exe' = (Get-FileHash "$stage/ferroc.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
               'ferroc-gui.exe' = (Get-FileHash "$stage/ferroc-gui.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -91,10 +103,7 @@ jobs:
           targets: x86_64-unknown-linux-gnu
       - name: Check and test on build host
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --all-features --all-targets -- -D warnings
-          cargo test --locked --all-features --all-targets
-          python3 -B -m unittest discover -s scripts/tests -v
+          python3 -B scripts/verify.py --target x86_64-unknown-linux-gnu --output artifacts/verify-ci-linux
       - name: Install pinned cross-linker tools
         run: |
           python3 -m venv "$RUNNER_TEMP/ferroc-build-tools"
@@ -103,9 +112,19 @@ jobs:
           zig_path=$("$RUNNER_TEMP/ferroc-build-tools/bin/python" -c 'import pathlib,ziglang; print(pathlib.Path(ziglang.__file__).parent / "zig")')
           echo "CARGO_ZIGBUILD_ZIG_PATH=$zig_path" >> "$GITHUB_ENV"
           "$zig_path" version
-      - name: Build glibc 2.17 target and verify actual runtime
+      - name: Verify default CLI remains fleet-disabled
         run: |
-          cargo zigbuild --locked --release --target x86_64-unknown-linux-gnu.2.17 --bin ferroc
+          default_target="$RUNNER_TEMP/ferroc-default-target"
+          CARGO_TARGET_DIR="$default_target" cargo build --locked --release --no-default-features --bin ferroc
+          default_help="$RUNNER_TEMP/ferroc-default-help.txt"
+          "$default_target/release/ferroc" --help > "$default_help"
+          if grep -q 'fleet-inventory' "$default_help"; then
+            echo 'default build unexpectedly exposes fleet commands' >&2
+            exit 1
+          fi
+      - name: Build fleet-core glibc 2.17 target and verify actual runtime
+        run: |
+          cargo zigbuild --locked --release --features fleet-core --target x86_64-unknown-linux-gnu.2.17 --bin ferroc
           python3 -B scripts/verify-linux-compat.py --binary target/x86_64-unknown-linux-gnu/release/ferroc --report artifacts/linux-compat.json
       - name: Package verified Linux CLI
         run: |
@@ -113,11 +132,13 @@ jobs:
           mkdir -p "$stage"
           cp target/x86_64-unknown-linux-gnu/release/ferroc "$stage/ferroc"
           cp LICENSE NOTICE SECURITY.md "$stage/"
+          mkdir -p "$stage/docs/licenses"
+          cp docs/licenses/windui-LICENSE-MIT "$stage/docs/licenses/"
           cp artifacts/linux-compat.json "$stage/linux-compat.json"
           python3 - <<'PY'
           import hashlib, json, os, pathlib, subprocess
           p = pathlib.Path('dist/ferroc-linux-x86_64-glibc2.17')
-          info = {'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), 'tag': os.environ['GITHUB_REF_NAME'], 'target': 'x86_64-unknown-linux-gnu.2.17', 'rustc': subprocess.check_output(['rustc', '--version'], text=True).strip(), 'zigbuild': '0.24.1', 'zig': '0.14.1', 'binarySha256': hashlib.sha256((p/'ferroc').read_bytes()).hexdigest()}
+          info = {'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), 'tag': os.environ['GITHUB_REF_NAME'], 'target': 'x86_64-unknown-linux-gnu.2.17', 'features': 'fleet-core', 'rustc': subprocess.check_output(['rustc', '--version'], text=True).strip(), 'zigbuild': '0.24.1', 'zig': '0.14.1', 'binarySha256': hashlib.sha256((p/'ferroc').read_bytes()).hexdigest()}
           (p/'BUILD-INFO.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
           (p/'README.txt').write_text('ferroc CLI preview. Documentation: https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/blob/' + info['commit'] + '/README.md\n', encoding='utf-8')
           PY

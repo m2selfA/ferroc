@@ -6,17 +6,18 @@ use super::{
     job::{FileGrant, JobSpec, LeaseProfile, Permission, RoutePolicy, ValidatedGrant},
     protocol::{Binding, MAX_DATA, device_digest},
     setup::PreparedSetup,
-    setup_agent::{ApprovedSetupNow, ConfiguredSetupPeer, LocalSetupApproval},
+    setup_agent::{ConfiguredSetupPeer, LocalSetupApproval},
     setup_lease::{ApprovedLocalClock, SetupLease},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -40,6 +41,74 @@ struct File {
     data_routes: bool,
     #[serde(default)]
     transfer: Option<TransferFile>,
+    #[serde(default)]
+    history: Option<HistoryFile>,
+}
+/// Explicit history selection for one provisioned round and one local history
+/// object. A bounded retry plan is a separate local opt-in.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HistoryFile {
+    #[serde(default)]
+    mcp: bool,
+    round_id: Uuid,
+    request_id: Uuid,
+    #[serde(default)]
+    consumption_proof: bool,
+    source_task_db: Option<PathBuf>,
+    target_db: Option<PathBuf>,
+    retry: Option<HistoryRetryPlan>,
+}
+/// Explicit local successor IDs and a fixed admission/connection budget.
+/// Each attempt still creates a new Runtime and current local query approval.
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistoryRetryPlan {
+    request_ids: Vec<Uuid>,
+    budget_ms: u64,
+}
+impl HistoryRetryPlan {
+    fn validate(&self, first: Uuid, consumption_proof: bool) -> Result<()> {
+        ensure!(
+            consumption_proof,
+            "history retry requires explicit v2 result acceptance"
+        );
+        ensure!(
+            (2..=3).contains(&self.request_ids.len()),
+            "history retry needs two or three explicit attempts"
+        );
+        ensure!(
+            (1..=90_000).contains(&self.budget_ms),
+            "history retry budget must be within 90 seconds"
+        );
+        ensure!(
+            self.request_ids[0] == first,
+            "history retry must start with the configured request id"
+        );
+        for (index, id) in self.request_ids.iter().enumerate() {
+            ensure!(
+                !id.is_nil() && !self.request_ids[..index].contains(id),
+                "history retry requires fresh non-nil request IDs"
+            );
+        }
+        Ok(())
+    }
+    pub fn request_ids(&self) -> &[Uuid] {
+        &self.request_ids
+    }
+    pub fn budget(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.budget_ms)
+    }
+}
+#[derive(Clone)]
+struct HistoryConfig {
+    mcp: bool,
+    round_id: Uuid,
+    request_id: Uuid,
+    consumption_proof: bool,
+    source_task_db: Option<PathBuf>,
+    target_db: Option<PathBuf>,
+    retry: Option<HistoryRetryPlan>,
 }
 /// Explicit LOCAL opt-in to drive the existing source/target pumps for the
 /// provisioned rounds. Paths and grants still come from the approved rounds.
@@ -52,6 +121,8 @@ struct TransferFile {
     #[serde(default)]
     linux_anonymous_stage: bool,
     host_db: Option<PathBuf>,
+    /// Existing private DB for source-side task history. It is never the target host DB.
+    source_task_db: Option<PathBuf>,
     create_parents_below: Option<PathBuf>,
     #[serde(default)]
     mcp: bool,
@@ -107,7 +178,7 @@ pub(crate) struct RoundFile {
 }
 /// LOCAL descriptive selection only. This deserialized object cannot construct
 /// a lease, StoppedCreators or a writer. Target admission checks actual same-DB
-/// row/object/checkpoint again, and always requires BOTH fresh recovery proofs.
+/// row/object/checkpoint again, and recovery admission still requires BOTH fresh proofs.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RecoveryPlan {
@@ -116,6 +187,15 @@ pub(crate) struct RecoveryPlan {
     pub(crate) stopped_owner: Option<Uuid>,
     pub(crate) revision: Option<u64>,
     pub(crate) max_prefix_bytes: u64,
+    /// Local source-history lineage only; never part of resume canonical bytes.
+    #[serde(default)]
+    pub(crate) lineage_id: Option<Uuid>,
+    /// Monotonic local recovery generation, starting at one.
+    #[serde(default = "default_recovery_generation")]
+    pub(crate) generation: u64,
+}
+fn default_recovery_generation() -> u64 {
+    1
 }
 impl RecoveryPlan {
     pub(crate) fn condition(
@@ -124,8 +204,49 @@ impl RecoveryPlan {
     ) -> Result<super::resume_condition::ResumeProposal> {
         super::resume_condition::ResumeProposal::build(&self.old_job, &self.checkpoint, next)
     }
+
+    pub(crate) fn local_lineage_id(&self) -> Uuid {
+        self.lineage_id.unwrap_or(self.old_job.transfer_id)
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn source_history_input(
+        &self,
+        next: &ValidatedGrant,
+    ) -> Result<super::source_task_journal::SourceRecoveryInput> {
+        self.validate(RoleFile::Source, next)?;
+        let condition = self.condition(next)?;
+        let job = next.job();
+        Ok(super::source_task_journal::SourceRecoveryInput {
+            lineage_id: self.local_lineage_id(),
+            generation: self.generation,
+            old_job_digest: self.old_job.digest()?,
+            old_transfer_id: self.old_job.transfer_id,
+            old_file_id: self.old_job.file_id,
+            old_idempotency_key: self.old_job.idempotency_key.clone(),
+            new_job_digest: job.digest()?,
+            new_transfer_id: job.transfer_id,
+            new_file_id: job.file_id,
+            new_idempotency_key: job.idempotency_key.clone(),
+            checkpoint_bytes: condition.prefix_bytes(),
+            checkpoint_sha256: condition.prefix_sha256(),
+            condition_digest: condition.digest(),
+        })
+    }
     fn validate(&self, role: RoleFile, next: &ValidatedGrant) -> Result<()> {
         self.condition(next)?;
+        ensure!(self.generation > 0, "recovery generation must be positive");
+        ensure!(
+            self.generation <= i64::MAX as u64,
+            "recovery generation exceeds journal range"
+        );
+        ensure!(
+            !self.lineage_id.is_some_and(|id| id.is_nil()),
+            "recovery lineage id must be non-nil"
+        );
+        ensure!(
+            self.generation == 1 || self.lineage_id.is_some(),
+            "repeated recovery requires an explicit lineage id"
+        );
         ensure!(
             self.max_prefix_bytes <= 1u64 << 30 && self.checkpoint.bytes() <= self.max_prefix_bytes,
             "recovery prefix exceeds local budget"
@@ -150,6 +271,15 @@ pub enum RoleFile {
     Source,
     Target,
 }
+/// Local query metadata only. It carries no setup grant, clock authority,
+/// lease, route ticket or pre-approved query owner. The query scope must still
+/// authorize the exact original job against current trust and local history.
+pub struct LocalHistoryQueryDescriptor {
+    pub identity: Arc<IdentityStore>,
+    pub peer: ConfiguredSetupPeer,
+    pub job: JobSpec,
+}
+pub type HistoryRound = (Uuid, RoleFile, Uuid, PathBuf, LocalHistoryQueryDescriptor);
 impl RoundFile {
     /// Descriptive resume digest from the relay operator's OWN local round file.
     pub(crate) fn recovery_condition(
@@ -203,18 +333,21 @@ impl RoundFile {
 pub struct ProvisionedRound {
     pub id: Uuid,
     pub role: RoleFile,
-    proposal: ValidatedGrant,
-    recovery: Option<RecoveryPlan>,
+    pub(crate) proposal: ValidatedGrant,
+    pub(crate) recovery: Option<RecoveryPlan>,
+    pub(crate) clock: Option<Arc<ApprovedLocalClock>>,
+    pub(crate) dynamic: bool,
 }
 /// Loaded configuration. Holds the DECRYPTED identity store, so it is not
 /// Clone/Debug/Serialize and must stay inside the trusted process.
 pub struct SetupProvision {
     store: Arc<IdentityStore>,
     peer: ConfiguredSetupPeer,
-    rounds: Vec<ProvisionedRound>,
-    lease_clock: Option<ApprovedLocalClock>,
+    rounds: Arc<super::local_rounds::LocalRoundRegistry>,
+    lease_clock: Option<Arc<ApprovedLocalClock>>,
     data_routes: bool,
-    transfer: Option<TransferPlan>,
+    transfer: Option<Arc<TransferPlan>>,
+    history: Option<HistoryConfig>,
 }
 pub(crate) struct TransferPlan {
     window_chunks: u8,
@@ -222,6 +355,8 @@ pub(crate) struct TransferPlan {
     linux_anonymous_stage: bool,
     #[cfg(any(windows, target_os = "linux"))]
     host_db: Option<PathBuf>,
+    #[cfg(any(windows, target_os = "linux"))]
+    source_task_db: Option<PathBuf>,
     create_parents_below: Option<PathBuf>,
     mcp: bool,
 }
@@ -238,6 +373,10 @@ impl TransferPlan {
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn host_db(&self) -> Option<&Path> {
         self.host_db.as_deref()
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn source_task_db(&self) -> Option<&Path> {
+        self.source_task_db.as_deref()
     }
     pub(crate) fn create_parents_below(&self) -> Option<&Path> {
         self.create_parents_below.as_deref()
@@ -319,6 +458,14 @@ impl SetupProvision {
             (1..=MAX_ROUNDS).contains(&file.rounds.len()),
             "setup config needs 1..=4 rounds"
         );
+        ensure!(
+            file.history.is_none() || (!file.data_routes && file.transfer.is_none()),
+            "history-only configuration cannot enable DATA routes or transfer"
+        );
+        ensure!(
+            file.history.is_none() || file.lease_authority.is_none(),
+            "history-only configuration cannot import DATA lease authority"
+        );
         let store = Arc::new(IdentityStore::open(
             &file.identity_store,
             protection(file.protection)?,
@@ -357,15 +504,72 @@ impl SetupProvision {
                     profile == LeaseProfile::SingleOwner,
                     "local clock approval requires single-owner profile"
                 );
-                Some(ApprovedLocalClock::single_owner_system_clock(
+                Some(Arc::new(ApprovedLocalClock::single_owner_system_clock(
                     uncertainty_ms,
-                )?)
+                )?))
             }
         };
         ensure!(
             !file.data_routes || lease_clock.is_some(),
             "DATA routes require explicit local lease authority"
         );
+        let history = match file.history {
+            None => None,
+            Some(history) => {
+                ensure!(
+                    !history.request_id.is_nil(),
+                    "history request id must be non-nil"
+                );
+                let round = file
+                    .rounds
+                    .iter()
+                    .find(|round| round.id == history.round_id)
+                    .context("history round is not configured")?;
+                ensure!(
+                    history.source_task_db.is_some() ^ history.target_db.is_some(),
+                    "history config needs exactly one local history database"
+                );
+                match round.role {
+                    RoleFile::Source => ensure!(
+                        history.source_task_db.is_some() && history.target_db.is_none(),
+                        "source history config needs sourceTaskDb"
+                    ),
+                    RoleFile::Target => ensure!(
+                        history.target_db.is_some() && history.source_task_db.is_none(),
+                        "target history config needs targetDb"
+                    ),
+                }
+                for database in [&history.source_task_db, &history.target_db]
+                    .into_iter()
+                    .flatten()
+                {
+                    ensure!(
+                        database.is_absolute() && !database.as_os_str().is_empty(),
+                        "history database must be an absolute local path"
+                    );
+                }
+                if let Some(retry) = &history.retry {
+                    retry.validate(history.request_id, history.consumption_proof)?;
+                }
+                ensure!(
+                    !history.mcp
+                        || (round.role == RoleFile::Source
+                            && history.consumption_proof
+                            && history.retry.is_some()),
+                    "history MCP requires a source-only explicit bounded v2 retry plan"
+                );
+                Some(HistoryConfig {
+                    mcp: history.mcp,
+                    round_id: history.round_id,
+                    request_id: history.request_id,
+                    consumption_proof: history.consumption_proof,
+                    source_task_db: history.source_task_db,
+                    target_db: history.target_db,
+                    retry: history.retry,
+                })
+            }
+        };
+
         let transfer = match file.transfer {
             None => None,
             Some(t) => {
@@ -383,9 +587,35 @@ impl SetupProvision {
                         "transfer host database must be an absolute local path"
                     );
                 }
+                #[cfg(not(any(windows, target_os = "linux")))]
+                ensure!(
+                    t.source_task_db.is_none(),
+                    "source task database is unsupported on this platform"
+                );
+                if let Some(db) = &t.source_task_db {
+                    ensure!(
+                        db.is_absolute() && !db.as_os_str().is_empty(),
+                        "source task database must be an absolute local path"
+                    );
+                    super::fence::local_path(db)?;
+                    ensure!(
+                        t.host_db.as_ref() != Some(db),
+                        "source task database must differ from target host database"
+                    );
+                }
                 ensure!(
                     t.host_db.is_some() || !file.rounds.iter().any(|r| r.role == RoleFile::Target),
                     "target rounds require a local host database"
+                );
+                let has_source_recovery = file
+                    .rounds
+                    .iter()
+                    .any(|r| r.role == RoleFile::Source && r.recovery.is_some());
+                ensure!(
+                    t.source_task_db.is_none()
+                        || ((t.mcp || has_source_recovery)
+                            && file.rounds.iter().any(|r| r.role == RoleFile::Source)),
+                    "source task database requires MCP or source recovery and a source round"
                 );
                 let has_target = file.rounds.iter().any(|r| r.role == RoleFile::Target);
                 if let Some(interval) = t.retained_checkpoint_bytes {
@@ -395,9 +625,22 @@ impl SetupProvision {
                             && (65536..=1u64 << 30).contains(&interval),
                         "retained checkpoints require a named target and bounded interval"
                     );
+                    let has_recovery = file.rounds.iter().any(|r| r.recovery.is_some());
+                    let has_recovery_target = file
+                        .rounds
+                        .iter()
+                        .any(|r| r.role == RoleFile::Target && r.recovery.is_some());
+                    let has_fresh_target = file
+                        .rounds
+                        .iter()
+                        .any(|r| r.role == RoleFile::Target && r.recovery.is_none());
                     ensure!(
-                        !file.rounds.iter().any(|r| r.recovery.is_some()),
-                        "fresh checkpoint opt-in cannot be mixed with recovery rounds"
+                        !has_recovery_target || !has_fresh_target,
+                        "checkpoint interval cannot mix fresh and recovery target rounds"
+                    );
+                    ensure!(
+                        !has_recovery || has_recovery_target,
+                        "checkpoint interval requires a target recovery round"
                     );
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -424,6 +667,7 @@ impl SetupProvision {
                 ensure!(
                     !has_target
                         || t.linux_anonymous_stage
+                        || t.retained_checkpoint_bytes.is_some()
                         || file
                             .rounds
                             .iter()
@@ -443,15 +687,17 @@ impl SetupProvision {
                     super::identity::open_private(root, true)
                         .context("parent creation requires an existing private root")?;
                 }
-                Some(TransferPlan {
+                Some(Arc::new(TransferPlan {
                     window_chunks: t.window_chunks,
                     retained_checkpoint_bytes: t.retained_checkpoint_bytes,
                     linux_anonymous_stage: t.linux_anonymous_stage,
                     #[cfg(any(windows, target_os = "linux"))]
                     host_db: t.host_db,
+                    #[cfg(any(windows, target_os = "linux"))]
+                    source_task_db: t.source_task_db,
                     create_parents_below: t.create_parents_below,
                     mcp: t.mcp,
-                })
+                }))
             }
         };
         let local = device_digest(&file.device)?;
@@ -459,6 +705,7 @@ impl SetupProvision {
         let mut ids = std::collections::HashSet::new();
         let mut bindings = std::collections::HashSet::new();
         let mut rounds = Vec::with_capacity(file.rounds.len());
+        let configured_round_count = file.rounds.len();
         for round in file.rounds {
             ensure!(
                 !round.id.is_nil() && ids.insert(round.id),
@@ -509,9 +756,22 @@ impl SetupProvision {
                     .as_ref()
                     .context("recovery requires explicit transfer configuration")?;
                 ensure!(
-                    !plan.mcp && plan.create_parents_below.is_none() && !plan.linux_anonymous_stage,
-                    "recovery needs existing parents, named stage and automatic stock pump"
+                    plan.create_parents_below.is_none() && !plan.linux_anonymous_stage,
+                    "recovery needs existing parents and a named stage"
                 );
+                if plan.mcp {
+                    ensure!(
+                        round.role == RoleFile::Source && configured_round_count == 1,
+                        "MCP recovery requires exactly one source recovery round"
+                    );
+                    #[cfg(any(windows, target_os = "linux"))]
+                    ensure!(
+                        plan.source_task_db.is_some(),
+                        "MCP recovery requires an explicit source task database"
+                    );
+                    #[cfg(not(any(windows, target_os = "linux")))]
+                    anyhow::bail!("MCP recovery is unsupported on this platform");
+                }
                 recovery.validate(round.role, &proposal)?;
             }
             if let Some(clock) = &lease_clock {
@@ -522,20 +782,31 @@ impl SetupProvision {
                 role: round.role,
                 proposal,
                 recovery: round.recovery,
+                clock: lease_clock.clone(),
+                dynamic: false,
             });
         }
+        let peer = ConfiguredSetupPeer {
+            device: file.peer.device,
+            fingerprint,
+            slot,
+            profile,
+        };
+        let rounds = super::local_rounds::LocalRoundRegistry::new(
+            store.clone(),
+            peer.clone(),
+            transfer.clone(),
+            file.data_routes,
+            rounds,
+        )?;
         Ok(Self {
             store,
-            peer: ConfiguredSetupPeer {
-                device: file.peer.device,
-                fingerprint,
-                slot,
-                profile,
-            },
+            peer,
             rounds,
             lease_clock,
             data_routes: file.data_routes,
             transfer,
+            history,
         })
     }
     pub(crate) fn validate_route_origin(&self, relay: &str) -> Result<()> {
@@ -560,18 +831,123 @@ impl SetupProvision {
         self.data_routes
     }
     pub(crate) fn transfer(&self) -> Option<&TransferPlan> {
-        self.transfer.as_ref()
+        self.transfer.as_deref()
     }
+    /// Return only the selected original job and local identity/peer metadata.
+    /// This is not setup approval: expired DATA grants are not revived, and the
+    /// separate query scope must authorize the local read against current trust.
+    pub fn history_round(&self) -> Result<Option<HistoryRound>> {
+        let Some(history) = &self.history else {
+            return Ok(None);
+        };
+        let round = self.rounds.lookup(history.round_id)?;
+        let database = match round.role {
+            RoleFile::Source => history
+                .source_task_db
+                .clone()
+                .context("source history database is missing")?,
+            RoleFile::Target => history
+                .target_db
+                .clone()
+                .context("target history database is missing")?,
+        };
+        Ok(Some((
+            round.id,
+            round.role,
+            history.request_id,
+            database,
+            LocalHistoryQueryDescriptor {
+                identity: self.store.clone(),
+                peer: self.peer.clone(),
+                job: round.proposal.job().clone(),
+            },
+        )))
+    }
+
+    /// Explicit local GUI/HTTP MCP action; never an automatic query.
+    #[cfg(test)]
+    pub(crate) fn history_mcp_fixture(
+        store: Arc<IdentityStore>,
+        peer: ConfiguredSetupPeer,
+        job: JobSpec,
+        database: PathBuf,
+        ids: Vec<Uuid>,
+        budget_ms: u64,
+    ) -> Result<Arc<Self>> {
+        let round_id = Uuid::new_v4();
+        let first = *ids.first().context("test history ids empty")?;
+        let retry = HistoryRetryPlan {
+            request_ids: ids,
+            budget_ms,
+        };
+        retry.validate(first, true)?;
+        let round: RoundFile = serde_json::from_value(serde_json::json!({
+            "id":round_id,"role":"source","job":job,
+            "sourceSession":Uuid::new_v4(),"targetSession":Uuid::new_v4(),
+            "chunkBytes":65536,"leaseMs":300000,
+            "issuedAtMs":job.deadline_ms.saturating_sub(7300000),
+            "authorizationId":Uuid::new_v4(),"keyEpoch":Uuid::new_v4()
+        }))?;
+        let proposal = round.materialize(LeaseProfile::SingleOwner)?;
+        let rounds = super::local_rounds::LocalRoundRegistry::new(
+            store.clone(),
+            peer.clone(),
+            None,
+            false,
+            vec![ProvisionedRound {
+                id: round_id,
+                role: RoleFile::Source,
+                proposal,
+                recovery: None,
+                clock: None,
+                dynamic: false,
+            }],
+        )?;
+        Ok(Arc::new(Self {
+            store,
+            peer,
+            rounds,
+            lease_clock: None,
+            data_routes: false,
+            transfer: None,
+            history: Some(HistoryConfig {
+                mcp: true,
+                round_id,
+                request_id: first,
+                consumption_proof: true,
+                source_task_db: Some(database),
+                target_db: None,
+                retry: Some(retry),
+            }),
+        }))
+    }
+
+    pub fn mcp_history_requested(&self) -> bool {
+        self.history.as_ref().is_some_and(|h| h.mcp)
+    }
+
+    pub fn history_retry_plan(&self) -> Option<&HistoryRetryPlan> {
+        self.history
+            .as_ref()
+            .and_then(|history| history.retry.as_ref())
+    }
+
+    pub fn history_consumption_proof(&self) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|history| history.consumption_proof)
+    }
+
     /// Public boolean for the binary entrypoint: does this local file request the
     /// preapproved-round MCP transfer surface? No grant/path detail is exposed.
     pub fn mcp_transfer_requested(&self) -> bool {
         self.transfer.as_ref().is_some_and(|t| t.mcp)
     }
-    pub(crate) fn recovery(&self, id: Uuid) -> Option<&RecoveryPlan> {
-        self.rounds
-            .iter()
-            .find(|r| r.id == id)
-            .and_then(|r| r.recovery.as_ref())
+    pub(crate) fn recovery(&self, id: Uuid) -> Option<RecoveryPlan> {
+        self.rounds.recovery(id)
+    }
+    pub(crate) fn local_round_registry(&self) -> Arc<super::local_rounds::LocalRoundRegistry> {
+        self.rounds.clone()
     }
     pub(crate) fn prepare_resume_route(
         &self,
@@ -624,73 +1000,31 @@ impl SetupProvision {
         id: Uuid,
         prepared: PreparedSetup,
     ) -> Result<SetupLease> {
-        let clock = self
-            .lease_clock
+        let round = self.rounds.lookup(id)?;
+        let clock = round
+            .clock
             .as_ref()
             .context("no local lease authority configured")?;
-        let round = self
-            .rounds
-            .iter()
-            .find(|r| r.id == id)
-            .context("unknown local setup round")?;
         clock.validate_grant(&round.proposal)?;
-        let local = LocalSetupApproval {
-            identity: self.store.clone(),
-            proposal: round.proposal.clone(),
-            peer: ConfiguredSetupPeer {
-                device: self.peer.device.clone(),
-                fingerprint: self.peer.fingerprint.clone(),
-                slot: self.peer.slot,
-                profile: self.peer.profile,
-            },
-            now: Arc::new(|| {
-                u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())
-                    .context("local clock overflow")
-            }),
-        };
         let role = match round.role {
             RoleFile::Source => super::protocol::Direction::SourceToTarget,
             RoleFile::Target => super::protocol::Direction::TargetToSource,
         };
-        runtime.authenticate_fleet_setup(prepared, local, role, clock.anchor()?)
+        runtime.authenticate_fleet_setup(
+            prepared,
+            self.rounds.local(&round)?,
+            role,
+            clock.anchor()?,
+        )
     }
 
-    /// Materialize the EXACT locally provisioned grant. Connection/reconnect
-    /// cannot mint identifiers, move its issuance time or extend its deadline.
+    /// Materialize only the original file rounds for connection startup. Native
+    /// rounds need explicit activation and are never replayed on reconnect.
     pub fn rounds(&self) -> Result<Vec<(Uuid, RoleFile, LocalSetupApproval)>> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .context("local clock before epoch")?
-            .as_millis();
-        let now = u64::try_from(now).context("local clock overflow")?;
-        let authority: Arc<ApprovedSetupNow> = Arc::new(|| {
-            let ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-            u64::try_from(ms).context("local clock overflow")
-        });
-        let mut out = Vec::with_capacity(self.rounds.len());
-        for round in &self.rounds {
-            ensure!(
-                now >= round.proposal.grant().issued_at_ms
-                    && now < round.proposal.grant().expires_at_ms,
-                "local setup time outside fixed grant lease"
-            );
-            let proposal = round.proposal.clone();
-            out.push((
-                round.id,
-                round.role,
-                LocalSetupApproval {
-                    identity: self.store.clone(),
-                    proposal,
-                    peer: ConfiguredSetupPeer {
-                        device: self.peer.device.clone(),
-                        fingerprint: self.peer.fingerprint.clone(),
-                        slot: self.peer.slot,
-                        profile: self.peer.profile,
-                    },
-                    now: authority.clone(),
-                },
-            ));
-        }
-        Ok(out)
+        self.rounds
+            .initial()?
+            .into_iter()
+            .map(|round| Ok((round.id, round.role, self.rounds.local(&round)?)))
+            .collect()
     }
 }

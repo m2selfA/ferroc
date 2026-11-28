@@ -11,7 +11,7 @@ use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -47,12 +47,41 @@ struct Approval {
     ttl: Duration,
     resume_condition_digest: Option<[u8; 32]>,
 }
-/// A strict local file is an OPERATOR route decision, not something a remote
-/// message may deserialize into authority. No tokens/keys or automatic reload.
+impl Approval {
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.id.is_nil(), "nil DATA approval");
+        ensure!(
+            self.grant.lease_profile() == LeaseProfile::SingleOwner,
+            "DATA approval requires single-owner profile"
+        );
+        ensure!(
+            device_digest(&self.devices[0])? == self.grant.job().source_device
+                && device_digest(&self.devices[1])? == self.grant.job().target_device,
+            "DATA approval device mismatch"
+        );
+        let ttl_ms = self.ttl.as_millis();
+        ensure!(
+            self.grant.job().route == super::job::RoutePolicy::RelayOnly
+                && (1..=300000).contains(&ttl_ms)
+                && self.ttl == Duration::from_millis(ttl_ms as u64),
+            "invalid DATA routing policy/TTL"
+        );
+        Ok(())
+    }
+}
+/// A strict local file or explicit native call is an OPERATOR route decision,
+/// not something a remote message may deserialize into authority. No automatic reload.
 pub struct ApprovedDataRoutes {
     entries: Vec<Approval>,
 }
 impl ApprovedDataRoutes {
+    /// Explicitly mount an initially empty local approval scope. A file with an
+    /// empty approval list remains rejected; this does not enable a default router.
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
     pub fn load(path: &Path) -> Result<Self> {
         let raw = super::setup_config::read_bounded(path)?;
         let file: File = serde_json::from_slice(&raw).context("invalid local DATA approvals")?;
@@ -82,25 +111,69 @@ impl ApprovedDataRoutes {
                     && jobs.insert(grant.job().digest()?),
                 "duplicate/nil DATA approval"
             );
-            ensure!(
-                device_digest(&a.source_device_id)? == grant.job().source_device
-                    && device_digest(&a.target_device_id)? == grant.job().target_device,
-                "DATA approval device mismatch"
-            );
-            ensure!(
-                grant.job().route == super::job::RoutePolicy::RelayOnly
-                    && (1..=300000).contains(&a.ttl_ms),
-                "invalid DATA routing policy/TTL"
-            );
-            entries.push(Approval {
+            let approval = Approval {
                 id,
                 devices: [a.source_device_id, a.target_device_id],
                 grant,
                 ttl: Duration::from_millis(a.ttl_ms),
                 resume_condition_digest,
-            });
+            };
+            approval.validate()?;
+            entries.push(approval);
         }
         Ok(Self { entries })
+    }
+}
+/// Trusted LOCAL admission handle for one explicitly mounted relay scope.
+/// Not a wire DTO, grant signature, peer approval or lease. It holds only a weak
+/// scope reference and cannot keep a discarded router/control alive. Dropping
+/// it does not revoke existing approvals; the host may explicitly call stop.
+///
+/// ```
+/// use ferroc::fleet::route_control::LocalRouteApprovals;
+/// fn native_host_only(_: &LocalRouteApprovals) {}
+/// ```
+///
+/// ```compile_fail
+/// use ferroc::fleet::route_control::LocalRouteApprovals;
+/// let _: LocalRouteApprovals = serde_json::from_str("{}").unwrap();
+/// ```
+pub struct LocalRouteApprovals {
+    inner: Weak<RouteControl>,
+}
+impl LocalRouteApprovals {
+    /// Explicit local routing decision for a fresh exact grant. Remote frames
+    /// cannot call this API. Both authenticated roles must still present before
+    /// any ticket is minted; local pin/time/file permission is not inferred.
+    pub fn approve_fresh(
+        &self,
+        id: Uuid,
+        source_device: &str,
+        target_device: &str,
+        grant: ValidatedGrant,
+        ttl: Duration,
+    ) -> Result<()> {
+        let approval = Approval {
+            id,
+            devices: [source_device.into(), target_device.into()],
+            grant,
+            ttl,
+            resume_condition_digest: None,
+        };
+        approval.validate()?;
+        self.inner
+            .upgrade()
+            .context("local DATA approval scope gone")?
+            .approve_local(approval)
+    }
+    /// Stop future local approvals/presentations and close admitted routes in
+    /// this scope. Idempotent; does not wait for socket drain, delete stage data
+    /// or settle any peer's journal. Spent history is retained until scope drop.
+    pub fn stop(&self) -> Result<bool> {
+        self.inner
+            .upgrade()
+            .context("local DATA approval scope gone")?
+            .stop_local()
     }
 }
 struct Entry {
@@ -112,10 +185,27 @@ struct Entry {
     delivered: [bool; 2],
     resume: [Option<super::resume_route::RoleResumeProof>; 2],
 }
+impl Entry {
+    fn new(approval: Approval) -> Self {
+        Self {
+            approval,
+            peers: [None, None],
+            until: None,
+            activated: false,
+            failed: false,
+            delivered: [false, false],
+            resume: [None, None],
+        }
+    }
+}
+struct RouteState {
+    closed: bool,
+    entries: HashMap<Uuid, Entry>,
+}
 pub(crate) struct RouteControl {
     scope: Uuid,
     fleet: Arc<FleetRelay>,
-    entries: Mutex<HashMap<Uuid, Entry>>,
+    state: Mutex<RouteState>,
 }
 /// Sensitive one-shot delivery; never Clone/Debug/Serialize or logged.
 pub(crate) struct RouteDelivery {
@@ -146,27 +236,64 @@ impl RouteControl {
         Self {
             scope,
             fleet,
-            entries: Mutex::new(
-                local
+            state: Mutex::new(RouteState {
+                closed: false,
+                entries: local
                     .entries
                     .into_iter()
-                    .map(|a| {
-                        (
-                            a.id,
-                            Entry {
-                                approval: a,
-                                peers: [None, None],
-                                until: None,
-                                activated: false,
-                                failed: false,
-                                delivered: [false, false],
-                                resume: [None, None],
-                            },
-                        )
-                    })
+                    .map(|a| (a.id, Entry::new(a)))
                     .collect(),
-            ),
+            }),
         }
+    }
+    pub(crate) fn local_approvals(self: &Arc<Self>) -> LocalRouteApprovals {
+        LocalRouteApprovals {
+            inner: Arc::downgrade(self),
+        }
+    }
+    fn approve_local(&self, approval: Approval) -> Result<()> {
+        let digest = approval.grant.digest();
+        let job = approval.grant.job().digest()?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("DATA control poisoned"))?;
+        ensure!(!state.closed, "DATA approval scope stopped");
+        ensure!(
+            state.entries.len() < MAX_APPROVALS,
+            "DATA approval history full"
+        );
+        ensure!(
+            !state.entries.contains_key(&approval.id),
+            "DATA approval id spent"
+        );
+        for e in state.entries.values() {
+            ensure!(
+                e.approval.grant.digest() != digest,
+                "DATA approval grant spent"
+            );
+            ensure!(
+                e.approval.grant.job().digest()? != job,
+                "DATA approval job spent"
+            );
+        }
+        state.entries.insert(approval.id, Entry::new(approval));
+        Ok(())
+    }
+    fn stop_local(&self) -> Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("DATA control poisoned"))?;
+        if state.closed {
+            return Ok(false);
+        }
+        state.closed = true;
+        for e in state.entries.values_mut() {
+            e.failed = true;
+            self.fleet.close_grant(&e.approval.grant);
+        }
+        Ok(true)
     }
     pub fn scope(&self) -> Uuid {
         self.scope
@@ -189,10 +316,12 @@ impl RouteControl {
         now: Instant,
         resume: Option<super::resume_route::RoleResumeProof>,
     ) -> Result<Option<[RouteDelivery; 2]>> {
-        let mut entries = self
-            .entries
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| anyhow::anyhow!("DATA control poisoned"))?;
+        ensure!(!state.closed, "DATA approval scope stopped");
+        let entries = &mut state.entries;
         let e = entries
             .get_mut(&id)
             .context("DATA route not locally approved")?;
@@ -277,10 +406,12 @@ impl RouteControl {
         ]))
     }
     pub fn peers(&self, id: Uuid) -> Result<[Peer; 2]> {
-        let entries = self
-            .entries
+        let state = self
+            .state
             .lock()
             .map_err(|_| anyhow::anyhow!("DATA control poisoned"))?;
+        ensure!(!state.closed, "DATA approval scope stopped");
+        let entries = &state.entries;
         let e = entries.get(&id).context("DATA route missing")?;
         let [Some(a), Some(b)] = &e.peers else {
             anyhow::bail!("DATA peers incomplete")
@@ -288,10 +419,12 @@ impl RouteControl {
         Ok([a.clone(), b.clone()])
     }
     pub fn may_deliver(&self, d: &RouteDelivery, now: Instant) -> Result<()> {
-        let entries = self
-            .entries
+        let state = self
+            .state
             .lock()
             .map_err(|_| anyhow::anyhow!("DATA control poisoned"))?;
+        ensure!(!state.closed, "DATA approval scope stopped");
+        let entries = &state.entries;
         let e = entries.get(&d.id).context("DATA route missing")?;
         ensure!(
             e.activated
@@ -304,23 +437,24 @@ impl RouteControl {
         Ok(())
     }
     pub fn sent(&self, d: &RouteDelivery) {
-        if let Ok(mut entries) = self.entries.lock()
-            && let Some(e) = entries.get_mut(&d.id)
+        if let Ok(mut state) = self.state.lock()
+            && !state.closed
+            && let Some(e) = state.entries.get_mut(&d.id)
         {
             e.delivered[d.role] = true;
         }
     }
     pub fn failed(&self, id: Uuid) {
-        if let Ok(mut entries) = self.entries.lock()
-            && let Some(e) = entries.get_mut(&id)
+        if let Ok(mut state) = self.state.lock()
+            && let Some(e) = state.entries.get_mut(&id)
         {
             e.failed = true;
             self.fleet.close_grant(&e.approval.grant);
         }
     }
     pub fn disconnected(&self, peer: &Peer) {
-        if let Ok(mut entries) = self.entries.lock() {
-            for e in entries.values_mut() {
+        if let Ok(mut state) = self.state.lock() {
+            for e in state.entries.values_mut() {
                 if e.peers.iter().any(|p| p.as_ref() == Some(peer)) {
                     e.failed = true;
                     self.fleet.close_grant(&e.approval.grant);

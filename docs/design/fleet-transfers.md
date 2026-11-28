@@ -1,6 +1,8 @@
 # ferroc fleet 内机器互传实现规划
 
-> **当前状态（2026-11-16）：** relay-only预批准文件传输、四个MCP任务工具、Windows/Linux本机scan/dry-run/精确排除/owner绑定分页已有实现，Windows与XFS各有真实10万文件扫描证据（非网络apply）。Linux显式O_TMPFILE原FD无覆盖接收已接入活跃lease/journal/v9收据；新release已过真实glibc2.17容器MCP25读写和两机0B至128MiB双端完整收据/SQL/SHA核验。新Linux1GiB目标已结算而Source失败，不能报双端成功；旧公网TLS128MiB的300s失败独立保留，新公网TLS仅3B/8MiB闭环。Linux显式父目录创建已实现并独立验证；Linux覆盖、通用远程目录审批/apply、空目录/删除、重启续传、QUIC/NAT及生产交付仍缺。具体分层证据见[Linux接收记录](../verification/linux-fleet-receiver.md)，不能把组件/扫描/SSH转发和公网或生产资格混用。
+> **阅读范围：** 本文件保留原始设计与阶段历史；现役实现和分层证据以 [仓库说明](../../AGENTS.md) 及各项验证报告为准。下列 2026-11-16 状态不是当前完成清单。
+>
+> **历史状态快照（2026-11-16）：** relay-only预批准文件传输、四个MCP任务工具、Windows/Linux本机scan/dry-run/精确排除/owner绑定分页已有实现，Windows与XFS各有真实10万文件扫描证据（非网络apply）。Linux显式O_TMPFILE原FD无覆盖接收已接入活跃lease/journal/v9收据；新release已过真实glibc2.17容器MCP25读写和两机0B至128MiB双端完整收据/SQL/SHA核验。新Linux1GiB目标已结算而Source失败，不能报双端成功；旧公网TLS128MiB的300s失败独立保留，新公网TLS仅3B/8MiB闭环。Linux显式父目录创建已实现并独立验证；Linux覆盖、通用远程目录审批/apply、空目录/删除、重启续传、QUIC/NAT及生产交付仍缺。具体分层证据见[Linux接收记录](../verification/linux-fleet-receiver.md)，不能把组件/扫描/SSH转发和公网或生产资格混用。
 >
 > 基线：ferroc `02e5842`；参考源码、固定提交与证据分层见 [研究报告](../research/remote-agents-mcp-fleet.md)。不计划与 remote-agents-mcp wire 兼容。
 

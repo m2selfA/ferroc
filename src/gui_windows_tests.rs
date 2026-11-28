@@ -67,6 +67,8 @@ fn resident_native_minimize_reopen_tooltip_queue_and_zero_window_exit() {
         relay: signal(String::new()),
         proxy: signal(String::new()),
         direct: signal(true),
+        #[cfg(feature = "fleet-core")]
+        approval_file: signal(String::new()),
     };
     let view = View {
         control,
@@ -79,6 +81,8 @@ fn resident_native_minimize_reopen_tooltip_queue_and_zero_window_exit() {
         relay_status: signal("disabled".into()),
         start_text: signal("启动 Agent".into()),
         pause_text: signal("暂停 HTTP".into()),
+        #[cfg(feature = "fleet-core")]
+        fleet_approval: signal("native test no approval".into()),
     };
     let title = format!("ferroc native probe {}", std::process::id());
     let failures = Rc::new(RefCell::new(Vec::<String>::new()));

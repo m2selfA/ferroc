@@ -131,8 +131,7 @@ impl<'r> FleetHost<'r> {
                     && old.phase() == Phase::Interrupted
                     && old.data_seal().is_none()
                     && old.intent().is_none()
-                    && old.receipt().is_none()
-                    && old.migration_origin().is_none(),
+                    && old.receipt().is_none(),
                 "recovery needs exact recovered precommit row"
             );
             let retained = old
@@ -204,6 +203,19 @@ impl<'r> FleetHost<'r> {
                 .begin_migrated_receive(&new_key, migrated.revision(), &next, &condition)?;
             let _parent = check_stage(db, &snapshot, &file, self, false)?;
             records.receive_admission()?;
+            // The migration admission already rehashed this prefix under the
+            // live gate. Bind that verified prefix to the NEW job before DATA
+            // starts, so a later crash has a real checkpoint to select.
+            let snapshot = Journal::existing_fenced(&mut db.connection, &db.fence)?.record_prefix(
+                &new_key,
+                snapshot.revision(),
+                condition.prefix_bytes(),
+                condition.prefix_sha256(),
+                next.digest(),
+                next.grant().binding.clone(),
+            )?;
+            let _parent = check_stage(db, &snapshot, &file, self, false)?;
+            records.receive_admission()?;
             let ranges = ReceiveRanges::with_verified_prefix(
                 next.job().bytes_total,
                 condition.prefix_bytes(),
@@ -234,6 +246,8 @@ impl<'r> FleetHost<'r> {
             flow_ack: None,
             renewal: None,
             unsynced: 0,
+            checkpoint_interval: None,
+            checkpointed: condition.prefix_bytes(),
             persisted: condition.prefix_bytes(),
             operation,
         })

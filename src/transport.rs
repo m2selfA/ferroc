@@ -1,3 +1,8 @@
+#[cfg(feature = "fleet-core")]
+use crate::fleet::{
+    history_query_backend::{HistoryBackendOutcome, HistoryQueryBackend, HistoryQueryOutbox},
+    source_task_journal::SourceTaskJournal,
+};
 use crate::{
     protocol::{MAX_FRAME, RelayMessage, VERSION},
     runtime::{Runtime, tools},
@@ -9,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(feature = "fleet-core")]
 use std::collections::HashMap;
-use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashSet, future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     io::AsyncWriteExt,
     sync::mpsc,
@@ -17,6 +22,26 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
+
+#[cfg(feature = "fleet-core")]
+#[path = "history_retry.rs"]
+mod history_retry;
+#[cfg(feature = "fleet-core")]
+pub use history_retry::{
+    HistoryRetryApproval, run_history_v2_with_retry, run_history_v2_with_retry_until,
+};
+
+#[allow(dead_code)]
+#[derive(Debug)]
+enum HistoryCompletion {
+    #[cfg(feature = "fleet-core")]
+    SourceObservation(Box<crate::fleet::history_query::HistoryQueryObservation>),
+    #[cfg(feature = "fleet-core")]
+    TargetReplyWritten,
+    #[cfg(feature = "fleet-core")]
+    TargetVerifiedSourceAcceptance,
+}
+type HistoryCompletionFuture = Pin<Box<dyn Future<Output = Result<HistoryCompletion>> + Send>>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +51,100 @@ pub struct Credentials {
     pub device_token: String,
     pub name: String,
     pub paired_at: String,
+}
+#[cfg(feature = "fleet-core")]
+type HistorySessionParts = (
+    HistoryQueryBackend,
+    HistoryQueryOutbox,
+    String,
+    Option<tokio::sync::oneshot::Receiver<Result<HistoryBackendOutcome>>>,
+    Option<Arc<SourceTaskJournal>>,
+    Option<uuid::Uuid>,
+    u16,
+);
+#[cfg(feature = "fleet-core")]
+pub struct HistorySession {
+    backend: HistoryQueryBackend,
+    outbox: HistoryQueryOutbox,
+    peer_device: String,
+    completion: Option<tokio::sync::oneshot::Receiver<Result<HistoryBackendOutcome>>>,
+    source_history: Option<Arc<SourceTaskJournal>>,
+    report_request_id: Option<uuid::Uuid>,
+    protocol_version: u16,
+}
+#[cfg(feature = "fleet-core")]
+impl HistorySession {
+    pub fn new(backend: HistoryQueryBackend, outbox: HistoryQueryOutbox) -> Result<Self> {
+        let version = backend
+            .protocol_version()?
+            .context("history backend has no active round")?;
+        Self::new_for_version(backend, outbox, version)
+    }
+
+    pub fn new_with_consumption(
+        backend: HistoryQueryBackend,
+        outbox: HistoryQueryOutbox,
+    ) -> Result<Self> {
+        Self::new_for_version(
+            backend,
+            outbox,
+            crate::fleet::history_query::HISTORY_QUERY_ACCEPTANCE_VERSION,
+        )
+    }
+
+    fn new_for_version(
+        backend: HistoryQueryBackend,
+        outbox: HistoryQueryOutbox,
+        version: u16,
+    ) -> Result<Self> {
+        ensure!(
+            backend.protocol_version()? == Some(version),
+            "history backend/session protocol version mismatch"
+        );
+        ensure!(
+            backend.scope() == outbox.scope(),
+            "history backend/outbox scope mismatch"
+        );
+        ensure!(
+            backend.peer_device() == outbox.peer_device(),
+            "history backend/outbox peer mismatch"
+        );
+        Ok(Self {
+            peer_device: backend.peer_device().to_owned(),
+            backend,
+            outbox,
+            completion: None,
+            source_history: None,
+            report_request_id: None,
+            protocol_version: version,
+        })
+    }
+    pub fn with_completion(
+        mut self,
+        completion: tokio::sync::oneshot::Receiver<Result<HistoryBackendOutcome>>,
+    ) -> Self {
+        self.completion = Some(completion);
+        self
+    }
+    pub fn with_source_history(mut self, journal: Arc<SourceTaskJournal>) -> Self {
+        self.source_history = Some(journal);
+        self
+    }
+    pub fn with_report_request_id(mut self, request_id: uuid::Uuid) -> Self {
+        self.report_request_id = Some(request_id);
+        self
+    }
+    fn into_parts(self) -> HistorySessionParts {
+        (
+            self.backend,
+            self.outbox,
+            self.peer_device,
+            self.completion,
+            self.source_history,
+            self.report_request_id,
+            self.protocol_version,
+        )
+    }
 }
 
 pub fn relay_url(input: &str) -> Result<Url> {
@@ -269,13 +388,29 @@ pub async fn pair_with_network_observed(
     }
 }
 pub fn hello(creds: &Credentials, setup: bool) -> Value {
-    hello_with_tools(creds, setup, tools())
+    hello_with_tools_and_history(creds, setup, None, tools())
 }
 /// Same handshake with an explicit local tool catalog (fleet MCP attaches its
 /// own four tools only when the local service exists).
 pub fn hello_with_tools(
     creds: &Credentials,
     setup: bool,
+    tools: Vec<crate::protocol::ToolDefinition>,
+) -> Value {
+    hello_with_tools_and_history(creds, setup, None, tools)
+}
+/// Explicit history-query capability advertisement for a caller that has
+/// already installed a native query backend. Stock agents use `hello` and do
+/// not advertise this capability. The wire flag grants no approval or DB
+/// authority by itself.
+#[cfg(feature = "fleet-core")]
+pub fn hello_with_history(creds: &Credentials, setup: bool, history: bool) -> Value {
+    hello_with_tools_and_history(creds, setup, history.then_some(1), tools())
+}
+fn hello_with_tools_and_history(
+    creds: &Credentials,
+    setup: bool,
+    history: Option<u16>,
     tools: Vec<crate::protocol::ToolDefinition>,
 ) -> Value {
     let platform = match std::env::consts::OS {
@@ -288,11 +423,17 @@ pub fn hello_with_tools(
         "aarch64" => "arm64",
         s => s,
     };
+    #[cfg(not(feature = "fleet-core"))]
+    let _ = history;
     let mut value = json!({"type":"hello","protocol":VERSION,"device":{"deviceId":creds.device_id,"name":creds.name,"platform":platform,"arch":arch,
         "hostname":std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).unwrap_or_else(|_|"ferroc-host".into()),
         "agentVersion":env!("CARGO_PKG_VERSION"),"coreVersion":concat!("ferroc-",env!("CARGO_PKG_VERSION"))},"tools":tools});
     if setup {
         value["fleetSetupProtocol"] = json!(1);
+    }
+    #[cfg(feature = "fleet-core")]
+    if let Some(version) = history {
+        value["fleetHistoryProtocol"] = json!(version);
     }
     value
 }
@@ -323,6 +464,19 @@ async fn next_mcp_start(
 async fn next_mcp_start(_rx: &mut Option<tokio::sync::mpsc::UnboundedReceiver<()>>) -> Option<()> {
     std::future::pending().await
 }
+#[cfg(feature = "fleet-core")]
+async fn next_local_activation(
+    rx: &mut Option<tokio::sync::mpsc::Receiver<crate::fleet::local_rounds::LocalActivation>>,
+) -> Option<crate::fleet::local_rounds::LocalActivation> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+#[cfg(not(feature = "fleet-core"))]
+async fn next_local_activation(_rx: &mut Option<tokio::sync::mpsc::Receiver<()>>) -> Option<()> {
+    std::future::pending().await
+}
 /// One value headed for the socket, optionally with a setup write receipt.
 struct Pending(Value, Option<tokio::sync::oneshot::Sender<()>>);
 struct SetupCompletion {
@@ -334,6 +488,8 @@ async fn session(
     runtime: Arc<Runtime>,
     creds: &Credentials,
     setup: SetupArg<'_>,
+    #[cfg(feature = "fleet-core")] history: Option<HistorySession>,
+    retry_history: bool,
     observe: &(dyn Fn(AgentEvent) + Send + Sync),
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<bool> {
@@ -366,11 +522,77 @@ async fn session(
         }
         None => (None, None, Vec::new()),
     };
+    #[cfg(feature = "fleet-core")]
+    let (mut local_round_session, mut local_commands) = match (setup, setup_backend.as_ref()) {
+        (Some(provision), Some(backend)) => {
+            let (scope, receiver) =
+                runtime.bind_fleet_local_rounds(provision, backend.scope(), &creds.relay_url)?;
+            (Some(scope), Some(receiver))
+        }
+        _ => (None, None),
+    };
+    #[cfg(not(feature = "fleet-core"))]
+    let mut local_commands: Option<tokio::sync::mpsc::Receiver<()>> = None;
     let flag = setup.is_some();
+    #[cfg(feature = "fleet-core")]
+    let history_enabled = history.is_some();
+    #[cfg(not(feature = "fleet-core"))]
+    let history_enabled = false;
+    #[cfg(feature = "fleet-core")]
+    let (
+        mut history_backend,
+        history_outbox,
+        history_peer,
+        history_completion,
+        history_store,
+        report_request_id,
+        history_protocol_version,
+    ) = history
+        .map(HistorySession::into_parts)
+        .map(
+            |(backend, outbox, peer, completion, store, request_id, version)| {
+                (
+                    Some(backend),
+                    Some(outbox),
+                    Some(peer),
+                    completion,
+                    store,
+                    request_id,
+                    Some(version),
+                )
+            },
+        )
+        .unwrap_or((None, None, None, None, None, None, None));
+    #[cfg(not(feature = "fleet-core"))]
+    let history_protocol_version: Option<u16> = None;
+    #[cfg(feature = "fleet-core")]
+    let mut history_completion: Option<HistoryCompletionFuture> =
+        history_completion.map(|receiver| {
+            Box::pin(async move {
+                let outcome = receiver
+                    .await
+                    .context("history completion observer dropped")??;
+                Ok(match outcome {
+                    HistoryBackendOutcome::SourceObservation(observation) => {
+                        HistoryCompletion::SourceObservation(observation)
+                    }
+                    HistoryBackendOutcome::TargetReplyWritten => {
+                        HistoryCompletion::TargetReplyWritten
+                    }
+                    HistoryBackendOutcome::TargetVerifiedSourceAcceptance => {
+                        HistoryCompletion::TargetVerifiedSourceAcceptance
+                    }
+                })
+            }) as HistoryCompletionFuture
+        });
+    #[cfg(not(feature = "fleet-core"))]
+    let mut history_completion: Option<HistoryCompletionFuture> = None;
     let (tx, mut rx) = mpsc::channel::<Pending>(8);
     // A completed socket write is the ONLY success signal for an emission.
     #[cfg(feature = "fleet-core")]
     let mut setup_writer = JoinSet::new();
+    #[cfg(feature = "fleet-core")]
+    let mut history_writer = JoinSet::new();
     #[cfg(feature = "fleet-core")]
     if let Some(mut outbox) = setup_outbox.take() {
         let forward = tx.clone();
@@ -385,6 +607,45 @@ async fn session(
                     break;
                 }
                 item.report_written();
+            }
+        });
+    }
+    #[cfg(feature = "fleet-core")]
+    if let (Some(mut outbox), Some(peer)) = (history_outbox, history_peer) {
+        let forward = tx.clone();
+        history_writer.spawn(async move {
+            while let Some(mut item) = outbox.recv().await {
+                let payload = match item.prepare_frame().await {
+                    Ok(payload) => payload,
+                    Err(_) => break,
+                };
+                let Ok(value) = serde_json::from_slice::<Value>(&payload) else {
+                    break;
+                };
+                let Some(stage) = value.get("stage").and_then(Value::as_str) else {
+                    break;
+                };
+                let Some(id) = value.get("id").and_then(Value::as_str) else {
+                    break;
+                };
+                let payload = match String::from_utf8(payload) {
+                    Ok(payload) => payload,
+                    Err(_) => break,
+                };
+                let frame = json!({
+                    "type": "fleetHistory",
+                    "request": {"stage": stage, "id": id, "peerDevice": peer, "payload": payload}
+                });
+                let (ack, wait) = tokio::sync::oneshot::channel();
+                if forward.send(Pending(frame, Some(ack))).await.is_err() {
+                    break;
+                }
+                if wait.await.is_err() {
+                    break;
+                }
+                if item.report_written().is_err() {
+                    break;
+                }
             }
         });
     }
@@ -404,23 +665,53 @@ async fn session(
     #[cfg(not(feature = "fleet-core"))]
     let mut mcp_starts: Option<tokio::sync::mpsc::UnboundedReceiver<()>> = None;
     #[cfg(feature = "fleet-core")]
-    let mut mcp_approvals: HashMap<uuid::Uuid, crate::fleet::setup_agent::LocalSetupApproval> =
-        HashMap::new();
-    #[cfg(feature = "fleet-core")]
     let mut mcp_tasks: HashMap<uuid::Uuid, uuid::Uuid> = HashMap::new();
     let mut transfer_tasks: JoinSet<TransferTask> = JoinSet::new();
-    let mut deadline = Instant::now() + Duration::from_secs(15);
+    let mut deadline = Instant::now() + Duration::from_secs(if history_enabled { 45 } else { 15 });
     let outcome: Result<bool> = async {
     #[cfg(feature = "fleet-core")]
-    let catalog=runtime.tools_for()?;
+    let catalog=if retry_history { Vec::new() } else { runtime.tools_for()? };
     #[cfg(not(feature = "fleet-core"))]
     let catalog=tools();
-    let greeting=hello_with_tools(creds,flag,catalog);
+    let greeting=hello_with_tools_and_history(creds,flag,history_protocol_version,catalog);
     #[cfg(feature = "fleet-core")]
     let greeting=if setup.is_some_and(|p|p.data_routes_requested()){let mut v=greeting;v["fleetDataProtocol"]=json!(1);v}else{greeting};
     timeout(Duration::from_secs(5), ws.send(Message::Text(greeting.to_string().into()))).await??;
     loop {
         tokio::select! {
+            Some(_command)=next_local_activation(&mut local_commands), if welcomed=>{
+                #[cfg(feature = "fleet-core")]
+                {
+                    let command = _command;
+                    let id = command.round.id;
+                    let activated = (|| -> Result<crate::fleet::local_rounds::LocalRoundActivation> {
+                        let local = command.approval(&runtime)?;
+                        match command.round.role {
+                            crate::fleet::setup_config::RoleFile::Source => {
+                                ensure!(mcp_starts.is_some() && mcp.as_ref().is_some_and(|m|setup.is_some_and(|p|Arc::ptr_eq(&m.rounds,&p.local_round_registry()))), "native source has no matching active MCP receiver");
+                                mcp.as_ref().context("native MCP missing")?.check_native_source_admission(&command.round.proposal)?;
+                                Ok(crate::fleet::local_rounds::LocalRoundActivation::SourceSelectable)
+                            },
+                            crate::fleet::setup_config::RoleFile::Target => {
+                                let backend = setup_backend.as_ref().context("no current setup backend")?;
+                                let waiter = backend.arm_target(id, local)?;
+                                setup_waiters.spawn(async move {
+                                    let proof = waiter.await.ok().and_then(Result::ok);
+                                    (id,SetupCompletion{prepared:proof.is_some(),proof})
+                                });
+                                Ok(crate::fleet::local_rounds::LocalRoundActivation::TargetArmed)
+                            },
+                        }
+                    })();
+                    // This acknowledgement only describes local activation, never
+                    // an optimistic socket write, PreparedSetup or file lease.
+                    if command.finish(&runtime, activated) {
+                        eprintln!("fleet setup round {id}: native approval activated locally");
+                    }
+                }
+                #[cfg(not(feature = "fleet-core"))]
+                { continue; }
+            },
             Some(_start)=next_mcp_start(&mut mcp_starts)=>{
                 #[cfg(feature = "fleet-core")]
                 {
@@ -429,7 +720,12 @@ async fn session(
                         if let Some(service)=mcp.as_ref(){service.abandon(start.round);}
                         continue;
                     }
-                    let Some(approval)=mcp_approvals.remove(&start.round) else {
+                    let approval = setup.and_then(|p| {
+                        let rounds = p.local_round_registry();
+                        let round = rounds.source(start.round).ok()?;
+                        rounds.local(&round).ok()
+                    });
+                    let Some(approval)=approval else {
                         if let Some(service)=mcp.as_ref(){service.abandon(start.round);}
                         continue;
                     };
@@ -460,6 +756,36 @@ async fn session(
                 #[cfg(not(feature = "fleet-core"))]
                 { let _=(id,result); }
             },
+            result = async {
+                history_completion
+                    .as_mut()
+                    .expect("history completion branch enabled")
+                    .await
+            }, if history_completion.is_some()=>{
+                let result = result?;
+                history_completion = None;
+                #[cfg(feature = "fleet-core")]
+                match result {
+                    HistoryCompletion::SourceObservation(observation) => {
+                        if let Some(store) = history_store.as_ref() {
+                            observation.persist_remote_report(
+                                store,
+                                report_request_id.unwrap_or(observation.request_id()),
+                            )?;
+                        }
+                        eprintln!("history round completed: SourceObservation({observation:?})");
+                    }
+                    HistoryCompletion::TargetReplyWritten => {
+                        eprintln!("history round completed: TargetReplyWritten");
+                    }
+                    HistoryCompletion::TargetVerifiedSourceAcceptance => {
+                        eprintln!("history round completed: target verified source-signed acceptance of this history result (not a DATA CommitAck)");
+                    }
+                }
+                #[cfg(not(feature = "fleet-core"))]
+                let _ = result;
+                if retry_history { return Ok(true); }
+            },
             result=setup_waiters.join_next(), if !setup_waiters.is_empty()=>{
                 let (id, completed) = result.context("setup observer missing")?.context("setup observer failed")?;
                 if completed.prepared { eprintln!("fleet setup round {id}: prepared locally"); }
@@ -473,6 +799,12 @@ async fn session(
                 if let (Some(provision), Some(proof)) = (setup, completed.proof)
                     && provision.lease_requested() {
                     ensure!(setup_leases.len() + setup_resumes.len() < 4, "setup lease capacity full");
+                    if let Some(task)=mcp_tasks.get(&id).copied()
+                        && !mcp.as_ref().is_some_and(|service|service.start_allowed(id,task)) {
+                        mcp_tasks.remove(&id);
+                        if let Some(service)=mcp.as_ref(){service.abandon(id);}
+                        continue;
+                    }
                     if provision.recovery(id).is_some() {
                         let pending=provision.prepare_resume_route(&runtime,id,proof)?;
                         tx.try_send(Pending(pending.request(),None)).map_err(|_|anyhow::anyhow!("resume DATA presentation queue unavailable"))?;
@@ -500,6 +832,8 @@ async fn session(
                 }
             },
             _=stop.changed()=>{
+                #[cfg(feature = "fleet-core")]
+                if let Some(backend) = history_backend.as_ref() { backend.shutdown().await?; }
                 drop(rx); // Do not strand result senders while draining admitted calls.
                 while let Some(result) = calls.join_next().await { result?; }
                 // Never let a later connection inherit this one's pending rounds.
@@ -516,7 +850,7 @@ async fn session(
             // failure. DATA itself stays bounded by its own link/lease budget.
             _=tokio::time::sleep_until(deadline),if transfer_tasks.is_empty()=>bail!("relay heartbeat/welcome timeout"),
             result=calls.join_next(),if !calls.is_empty()=>{result.context("call task missing")??;},
-            Some(pending)=rx.recv()=>{
+            Some(pending)=rx.recv(), if welcomed || !history_enabled=>{
                 let Pending(value, ack)=pending;
                 let text=value.to_string();
                 let text=if text.len()>MAX_FRAME {json!({"type":"result","id":value["id"],"error":{"code":"OUTPUT_LIMIT","message":"Response exceeds 1 MiB; operation may have completed; request smaller pages"}}).to_string()}else{text};
@@ -524,6 +858,10 @@ async fn session(
                 if let Some(ack)=ack { let _=ack.send(()); }
             },
             message=ws.next()=>{
+                #[cfg(feature = "fleet-core")]
+                if retry_history && welcomed && (message.is_none() || message.as_ref().is_some_and(|m| m.as_ref().is_err_and(history_retry::read_lost))) {
+                    return Err(history_retry::TransportLost.into());
+                }
                 let message=message.context("relay disconnected")??;
                 let msg=match message {
                     Message::Text(t)=>{
@@ -536,6 +874,23 @@ async fn session(
                             } else {
                                 ensure!(welcomed || value["type"] == "error", "setup frame before welcome");
                             }
+                        }
+                        #[cfg(feature = "fleet-core")]
+                        if let Some(expected_version) = history_protocol_version {
+                            let value: Value = serde_json::from_str(&t).context("malformed history relay frame")?;
+                            if value["type"] == "welcome" {
+                                ensure!(value["fleetHistoryProtocol"] == expected_version, "relay did not negotiate requested history protocol version");
+                            }
+                        }
+                        #[cfg(feature = "fleet-core")]
+                        if let Some(backend) = history_backend.as_ref()
+                            && serde_json::from_str::<Value>(&t)?["type"] == "fleetHistory" {
+                            ensure!(welcomed, "history frame before negotiated welcome");
+                            let value: Value = serde_json::from_str(&t)?;
+                            let sender = value["fromDevice"].as_str().context("history relay sender missing")?;
+                            let payload = value["payload"].as_str().context("history relay payload missing")?;
+                            backend.receive(backend.scope(), sender, payload.as_bytes())?;
+                            continue;
                         }
                         #[cfg(feature = "fleet-core")]
                         if serde_json::from_str::<Value>(&t)?["type"]=="fleetRoute" {
@@ -554,6 +909,23 @@ async fn session(
                                 let recovery=provision.recovery(ticket.id).context("local resume selection vanished")?.clone();
                                 let plan=provision.transfer().context("local resume transfer plan vanished")?;
                                 let snapshot=crate::fleet::transport_driver::TransferPlanSnapshot::from_plan(plan,owner.role());
+                                if let Some(task)=mcp_tasks.remove(&ticket.id){
+                                    let service=mcp.as_ref().context("MCP recovery service vanished")?;
+                                    let delivered=service.deliver(ticket.id,crate::fleet::mcp_transfer::SourceHandoff{
+                                        owner:crate::fleet::mcp_transfer::SourceOwner::Recovery(Box::new(owner)),
+                                        token:creds.device_token.clone(),plan:snapshot,stop:stop.clone()
+                                    });
+                                    if delivered {
+                                        let observer=Arc::clone(service);
+                                        transfer_tasks.spawn(async move {
+                                            let result=observer.wait_current_completion(task).await.map(|observed|crate::fleet::transport_driver::TransferOutcome::SourceObserved(Box::new(observed)));
+                                            (ticket.id,result)
+                                        });
+                                    } else {service.abandon(ticket.id);}
+                                    eprintln!("fleet setup round {}: handed to local MCP recovery task {task}: {delivered}",ticket.id);
+                                    continue;
+                                }
+                                ensure!(!(plan.mcp() && owner.role()==crate::fleet::protocol::Direction::SourceToTarget),"MCP recovery task missing");
                                 let rt=runtime.clone();let token=creds.device_token.clone();let stop=stop.clone();
                                 transfer_tasks.spawn(async move {
                                     let result=crate::fleet::transport_driver::run_resumed_transfer(rt,owner,token,snapshot,recovery,Duration::from_secs(300),stop).await;
@@ -572,12 +944,19 @@ async fn session(
                                 let idx=setup_leases.iter().position(|(id,_)|*id==ticket.id).context("DATA round vanished")?;
                                 let (_,owner)=setup_leases.remove(idx);
                                 let service=mcp.as_ref().context("MCP transfer service vanished")?;
-                                let delivered=service.deliver(ticket.id,crate::fleet::mcp_transfer::SourceHandoff{owner,token:creds.device_token.clone(),plan:snapshot,stop:stop.clone()});
+                                let delivered=service.deliver(ticket.id,crate::fleet::mcp_transfer::SourceHandoff{owner:crate::fleet::mcp_transfer::SourceOwner::Fresh(Box::new(owner)),token:creds.device_token.clone(),plan:snapshot,stop:stop.clone()});
                                 eprintln!("fleet setup round {}: handed to local MCP task {task}: {delivered}",ticket.id);
-                                if !delivered{service.abandon(ticket.id);}
+                                if delivered {
+                                    let observer=Arc::clone(service);
+                                    transfer_tasks.spawn(async move {
+                                        let result=observer.wait_current_completion(task).await.map(|observed|crate::fleet::transport_driver::TransferOutcome::SourceObserved(Box::new(observed)));
+                                        (ticket.id,result)
+                                    });
+                                } else {service.abandon(ticket.id);}
                                 continue;
                             }
                             if let Some(plan)=setup.and_then(|p|p.transfer()){
+                                ensure!(!(plan.mcp() && owner.role()==crate::fleet::protocol::Direction::SourceToTarget),"MCP source task missing");
                                 let role=owner.role();
                                 let snapshot=crate::fleet::transport_driver::TransferPlanSnapshot::from_plan(plan,role);
                                 let idx=setup_leases.iter().position(|(id,_)|*id==ticket.id).context("DATA round vanished")?;
@@ -598,7 +977,12 @@ async fn session(
                     },
                     Message::Ping(data)=>{timeout(Duration::from_secs(5),ws.send(Message::Pong(data))).await??;continue;},
                     Message::Pong(_)=>continue,
-                    Message::Close(c)=>{if c.is_some_and(|c|matches!(u16::from(c.code),4401|4403)){return Ok(false);}bail!("relay closed connection");},
+                    Message::Close(c)=>{
+                        if c.is_some_and(|c| matches!(u16::from(c.code), 4401 | 4403)) {
+                            return Ok(false);
+                        }
+                        bail!("relay closed connection");
+                    },
                     _=>bail!("unexpected non-text relay frame"),
                 };
                 match msg {
@@ -610,7 +994,8 @@ async fn session(
                             for (id,role,approval) in setup_rounds.drain(..){
                                 #[cfg(feature = "fleet-core")]
                                 if mcp.is_some() && role == crate::fleet::setup_config::RoleFile::Source {
-                                    mcp_approvals.insert(id, approval);
+                                    // The same provision registry supplies this decision
+                                    // when a live MCP task consumes its start command.
                                     continue;
                                 }
                                 let waiter = match role {
@@ -631,6 +1016,7 @@ async fn session(
                     },
                     RelayMessage::Error {code,message,fatal}=>{eprintln!("relay error {code}: {message}");if fatal{return Ok(false);}},
                     RelayMessage::Call {id,tool,args,timeout_ms}=>{
+                        ensure!(!retry_history, "history retry session does not accept tool calls");
                         ensure!(welcomed,"call before welcome");ensure!(id.len()<=128 && !id.is_empty(),"invalid call id");
                         ensure!(seen.len()<10000 && seen.insert(id.clone()),"duplicate call id or connection call limit reached");
                         if calls.len()>=4 || timeout_ms.is_some_and(|t|t==0 || t>120_000) {
@@ -650,21 +1036,27 @@ async fn session(
     }
     }.await;
     #[cfg(feature = "fleet-core")]
-    {
-        // Abort owned pumps FIRST: a target task drops its receiver (stage
-        // operation) before host close; no pump may outlive this session.
+    if let Some(scope) = local_round_session.as_mut() {
+        scope.close();
+    }
+    #[cfg(feature = "fleet-core")]
+    let mcp_drain_result = {
+        // Drop automatic pumps and MCP observers first. Then drain the actual
+        // task-registry workers; aborting an observer does not stop its worker.
         transfer_tasks.shutdown().await;
-        // Pending MCP tasks must fail rather than wait for a dead session.
-        if let Some(service) = mcp.as_ref() {
-            service.abandon_all();
-        }
+        let drained = if let Some(service) = mcp.as_ref() {
+            service.stop_session().await
+        } else {
+            Ok(())
+        };
         let released = setup_leases.len() + setup_resumes.len();
         setup_resumes.clear(); // drop actual pending resume ephemerals before backend retirement
         setup_leases.clear(); // revoke/drop live crypto BEFORE retiring this scope
         if released > 0 {
             eprintln!("fleet setup leases released locally: {released}");
         }
-    }
+        drained
+    };
     // Pending rounds belong to THIS connection: drain them before a reconnect
     // can advertise the capability again. Already handed-off proofs stand.
     #[cfg(feature = "fleet-core")]
@@ -673,7 +1065,15 @@ async fn session(
     }
     #[cfg(feature = "fleet-core")]
     setup_writer.shutdown().await;
+    #[cfg(feature = "fleet-core")]
+    history_writer.shutdown().await;
+    #[cfg(feature = "fleet-core")]
+    if let Some(backend) = history_backend.take() {
+        backend.shutdown().await?;
+    }
     setup_waiters.shutdown().await;
+    #[cfg(feature = "fleet-core")]
+    mcp_drain_result.context("local MCP session drain failed")?;
     outcome
 }
 pub async fn run(runtime: Arc<Runtime>, creds: &Credentials, once: bool) -> Result<()> {
@@ -690,7 +1090,50 @@ pub async fn run_with_setup(
     once: bool,
 ) -> Result<()> {
     let (_keepalive, stop) = tokio::sync::watch::channel(false);
-    run_inner(runtime, creds, Some(provision), once, &|_| {}, stop).await
+    run_inner(
+        runtime,
+        creds,
+        Some(provision),
+        #[cfg(feature = "fleet-core")]
+        None,
+        once,
+        &|_| {},
+        stop,
+    )
+    .await
+}
+/// Configured agent path with an explicit HistorySession. The backend and
+/// approval are created by the caller before the relay connection opens.
+#[cfg(feature = "fleet-core")]
+pub async fn run_with_setup_and_history(
+    runtime: Arc<Runtime>,
+    creds: &Credentials,
+    provision: &crate::fleet::setup_config::SetupProvision,
+    history: HistorySession,
+    once: bool,
+) -> Result<()> {
+    let (_keepalive, stop) = tokio::sync::watch::channel(false);
+    run_inner(
+        runtime,
+        creds,
+        Some(provision),
+        Some(history),
+        once,
+        &|_| {},
+        stop,
+    )
+    .await
+}
+/// Explicit CLI path with a one-shot HistorySession and no setup worker.
+#[cfg(feature = "fleet-core")]
+pub async fn run_with_history(
+    runtime: Arc<Runtime>,
+    creds: &Credentials,
+    history: HistorySession,
+    once: bool,
+) -> Result<()> {
+    let (_keepalive, stop) = tokio::sync::watch::channel(false);
+    run_inner(runtime, creds, None, Some(history), once, &|_| {}, stop).await
 }
 pub async fn run_observed_until(
     runtime: Arc<Runtime>,
@@ -699,7 +1142,17 @@ pub async fn run_observed_until(
     observe: &(dyn Fn(AgentEvent) + Send + Sync),
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    run_inner(runtime, creds, None, once, observe, stop).await
+    run_inner(
+        runtime,
+        creds,
+        None,
+        #[cfg(feature = "fleet-core")]
+        None,
+        once,
+        observe,
+        stop,
+    )
+    .await
 }
 /// Same observed/stop session WITH the local setup backend. The provision is
 /// loaded by the caller before this call and never derived from the wire; this is
@@ -713,16 +1166,51 @@ pub async fn run_with_setup_observed_until(
     observe: &(dyn Fn(AgentEvent) + Send + Sync),
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    run_inner(runtime, creds, Some(provision), once, observe, stop).await
+    run_inner(runtime, creds, Some(provision), None, once, observe, stop).await
+}
+#[cfg(feature = "fleet-core")]
+pub async fn run_with_history_observed_until(
+    runtime: Arc<Runtime>,
+    creds: &Credentials,
+    history: HistorySession,
+    observe: &(dyn Fn(AgentEvent) + Send + Sync),
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    run_inner(runtime, creds, None, Some(history), true, observe, stop).await
+}
+#[cfg(feature = "fleet-core")]
+pub async fn run_with_setup_and_history_observed_until(
+    runtime: Arc<Runtime>,
+    creds: &Credentials,
+    provision: &crate::fleet::setup_config::SetupProvision,
+    history: HistorySession,
+    observe: &(dyn Fn(AgentEvent) + Send + Sync),
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    run_inner(
+        runtime,
+        creds,
+        Some(provision),
+        Some(history),
+        true,
+        observe,
+        stop,
+    )
+    .await
 }
 async fn run_inner(
     runtime: Arc<Runtime>,
     creds: &Credentials,
     setup: SetupArg<'_>,
+    #[cfg(feature = "fleet-core")] mut history: Option<HistorySession>,
     once: bool,
     observe: &(dyn Fn(AgentEvent) + Send + Sync),
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+    // A history-only agent consumes its approved backend on the first attempt.
+    // End that agent when the attempt fails instead of reconnecting without it.
+    #[cfg(feature = "fleet-core")]
+    let once = once || (history.is_some() && setup.is_none());
     let mut backoff = 1;
     loop {
         let started = Instant::now();
@@ -730,7 +1218,18 @@ async fn run_inner(
             return Ok(());
         }
         observe(AgentEvent::Connecting);
-        match session(runtime.clone(), creds, setup, observe, stop.clone()).await {
+        match session(
+            runtime.clone(),
+            creds,
+            setup,
+            #[cfg(feature = "fleet-core")]
+            history.take(),
+            false,
+            observe,
+            stop.clone(),
+        )
+        .await
+        {
             Ok(false) => bail!(
                 "relay rejected/revoked credentials or sent fatal error; no automatic re-pairing; use a new --home and explicitly pair"
             ),

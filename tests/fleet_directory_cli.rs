@@ -4,11 +4,16 @@ use serde_json::Value;
 #[cfg(any(windows, target_os = "linux"))]
 use sha2::{Digest, Sha256};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
+fn test_binary() -> PathBuf {
+    std::env::var_os("FERROC_TEST_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ferroc").into())
+}
 fn run(allow: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ferroc"))
+    Command::new(test_binary())
         .args(["--allow-dir", allow.to_str().unwrap(), "fleet-dir"])
         .args(args)
         .output()
@@ -202,7 +207,7 @@ fn malformed_rules_limits_and_disabled_transfers_rejected() {
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
     }
-    let disabled = Command::new(env!("CARGO_BIN_EXE_ferroc"))
+    let disabled = Command::new(test_binary())
         .args(["--no-transfers", "fleet-dir", "scan", "--root", root])
         .output()
         .unwrap();

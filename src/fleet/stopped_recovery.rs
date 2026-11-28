@@ -24,8 +24,7 @@ impl Journal<'_> {
                 && s.data_seal().is_none()
                 && s.intent().is_none()
                 && s.receipt().is_none()
-                && !s.is_migrated_origin()
-                && s.migration_origin().is_none(),
+                && !s.is_migrated_origin(),
             "selected recovery row changed or is not precommit"
         );
         let retained = s

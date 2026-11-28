@@ -43,6 +43,24 @@ impl IdentityKey {
             .try_into()
             .expect("Ed25519 public key size")
     }
+    /// Closed query-only identity domains; not a generic byte signer or DATA grant.
+    pub(super) fn sign_history_query_message(
+        &self,
+        message: &super::history_query::SigningMessage<'_>,
+    ) -> Result<[u8; 64]> {
+        let (expected, bytes) = message.identity_and_bytes()?;
+        ensure!(
+            self.public() == expected,
+            "identity does not match history query role"
+        );
+        Ok(self
+            .0
+            .sign(&bytes)
+            .as_ref()
+            .try_into()
+            .expect("Ed25519 signature size"))
+    }
+
     /// Only the closed setup Offer/Response/Confirmation domains, never arbitrary bytes.
     pub(super) fn sign_setup_message(
         &self,

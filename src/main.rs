@@ -1,5 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
+#[cfg(feature = "fleet-core")]
+use ferroc::fleet::{
+    history_query::{HistoryQueryPeer, HistorySource, HistoryTaskSelector},
+    source_task_journal::SourceTaskJournal,
+};
 use ferroc::{
     config::Policy,
     network::Network,
@@ -34,17 +39,43 @@ enum Commands {
     /// LOCAL fleet identity/peer/endpoint setup only (no transfer or network).
     #[cfg(feature = "fleet-core")]
     Fleet(ferroc::fleet::admin_cli::FleetArgs),
+    /// LOCAL generate unapproved review cards, relay config and send_file arguments.
+    #[cfg(feature = "fleet-core")]
+    FleetOperatorDraft {
+        /// Existing exact description; its grant and deadline are preserved.
+        #[arg(long, required_unless_present = "request", conflicts_with = "request")]
+        description: Option<PathBuf>,
+        /// Simple local job request; generate internal IDs once and share the output.
+        #[arg(
+            long,
+            required_unless_present = "description",
+            conflicts_with = "description"
+        )]
+        request: Option<PathBuf>,
+    },
     /// LOCAL read-only directory scan/checksum dry-run; no apply or network.
     #[cfg(feature = "fleet-core")]
     FleetDir(ferroc::fleet::directory_cli::DirectoryArgs),
     /// LOCAL read-only fleet obligation view; no admission, release or network.
     #[cfg(feature = "fleet-core")]
     FleetInventory(ferroc::fleet::inventory_cli::InventoryArgs),
+    /// LOCAL source recovery-history selection; no transfer, state update or network.
+    #[cfg(feature = "fleet-core")]
+    FleetSourceHistory(ferroc::fleet::source_history_cli::SourceHistoryArgs),
     /// LOCAL explicit recovery of a STOPPED owner's absent allocation; no network.
     #[cfg(feature = "fleet-core")]
     FleetRelease(ferroc::fleet::release_cli::ReleaseArgs),
     /// Serve local MCP over newline-delimited JSON-RPC on stdio.
-    Stdio,
+    Stdio {
+        /// Explicitly load a local query-only History MCP provision. No pairing or auto-query.
+        #[cfg(feature = "fleet-core")]
+        #[arg(long, requires = "home")]
+        fleet_setup: Option<PathBuf>,
+        /// Existing paired home containing device.json; read-only in stdio mode.
+        #[cfg(feature = "fleet-core")]
+        #[arg(long, requires = "fleet_setup")]
+        home: Option<PathBuf>,
+    },
     /// Native Rust relay preview: SQLite, OAuth/PKCE, remote MCP and Web admin.
     Relay {
         #[arg(long, default_value = "127.0.0.1:3210")]
@@ -63,6 +94,10 @@ enum Commands {
         #[cfg(feature = "fleet-core")]
         #[arg(long, requires = "fleet_setup")]
         fleet_data_config: Option<PathBuf>,
+        /// Explicit history-query forwarding on this same relay/listener.
+        #[cfg(feature = "fleet-core")]
+        #[arg(long)]
+        fleet_history: bool,
     },
     /// Print the implemented tool definitions (not the upstream full feature set).
     Tools,
@@ -112,6 +147,8 @@ async fn run_agent(
     creds: &transport::Credentials,
     once: bool,
     #[cfg(feature = "fleet-core")] fleet_setup: Option<PathBuf>,
+    _history_stop: tokio::sync::watch::Receiver<bool>,
+    _history_retry_active: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     #[cfg(feature = "fleet-core")]
     if let Some(path) = fleet_setup {
@@ -119,8 +156,128 @@ async fn run_agent(
             &path,
             &creds.device_id,
         )?);
+        ensure!(
+            !provision.mcp_history_requested(),
+            "history MCP mode requires the configured GUI local HTTP MCP host"
+        );
+        if let Some(plan) = provision.history_retry_plan() {
+            ensure!(!once, "--once cannot be combined with a history retry plan");
+            let ids = plan.request_ids().to_vec();
+            let budget = plan.budget();
+            _history_retry_active.store(true, std::sync::atomic::Ordering::SeqCst);
+            return transport::run_history_v2_with_retry_until(
+                &runtime.policy,
+                creds,
+                &ids,
+                budget,
+                move |attempt_runtime, _request_id| {
+                    let provision = provision.clone();
+                    async move {
+                        let (_, role, _, database, local) = provision
+                            .history_round()?
+                            .context("history retry requires a configured history round")?;
+                        let peer = HistoryQueryPeer {
+                            device: local.peer.device.clone(),
+                            fingerprint: local.peer.fingerprint.clone(),
+                            slot: local.peer.slot,
+                        };
+                        let scope =
+                            attempt_runtime.open_fleet_history_queries(local.identity, peer)?;
+                        let job = local.job;
+                        match role {
+                            ferroc::fleet::setup_config::RoleFile::Source => {
+                                let approval = scope.approve_source(
+                                    job.clone(),
+                                    HistoryTaskSelector::Job {
+                                        transfer_id: job.transfer_id,
+                                        file_id: job.file_id,
+                                    },
+                                    HistorySource::Existing(&database),
+                                )?;
+                                let journal = Arc::new(SourceTaskJournal::open(&database)?);
+                                Ok(transport::HistoryRetryApproval::Source {
+                                    scope,
+                                    approval,
+                                    journal,
+                                })
+                            }
+                            ferroc::fleet::setup_config::RoleFile::Target => {
+                                let approval = scope.approve_target_history(job, &database)?;
+                                Ok(transport::HistoryRetryApproval::Target { scope, approval })
+                            }
+                        }
+                    }
+                },
+                _history_stop,
+            )
+            .await;
+        }
         if provision.mcp_transfer_requested() {
             runtime.open_fleet_mcp(provision.clone(), 8)?;
+        }
+        let history = if let Some((_round_id, role, request_id, database, local)) =
+            provision.history_round()?
+        {
+            let peer = HistoryQueryPeer {
+                device: local.peer.device.clone(),
+                fingerprint: local.peer.fingerprint.clone(),
+                slot: local.peer.slot,
+            };
+            let scope = runtime.open_fleet_history_queries(local.identity.clone(), peer)?;
+            let job = local.job;
+            let approval = match role {
+                ferroc::fleet::setup_config::RoleFile::Source => scope.approve_source(
+                    job.clone(),
+                    HistoryTaskSelector::Job {
+                        transfer_id: job.transfer_id,
+                        file_id: job.file_id,
+                    },
+                    HistorySource::Existing(&database),
+                )?,
+                ferroc::fleet::setup_config::RoleFile::Target => {
+                    scope.approve_target_history(job, &database)?
+                }
+            };
+            let source_journal = match role {
+                ferroc::fleet::setup_config::RoleFile::Source => {
+                    let journal = Arc::new(SourceTaskJournal::open(&database)?);
+                    approval.reserve_source_request(request_id, &journal)?;
+                    Some(journal)
+                }
+                ferroc::fleet::setup_config::RoleFile::Target => None,
+            };
+            let (backend, outbox) = runtime.open_fleet_history_backend(scope)?;
+            let consumption_proof = provision.history_consumption_proof();
+            let result = match (role, consumption_proof) {
+                (ferroc::fleet::setup_config::RoleFile::Source, false) => {
+                    backend.start_source(request_id, approval)?
+                }
+                (ferroc::fleet::setup_config::RoleFile::Target, false) => {
+                    backend.arm_target(request_id, approval)?
+                }
+                (ferroc::fleet::setup_config::RoleFile::Source, true) => {
+                    backend.start_source_with_consumption(request_id, approval)?
+                }
+                (ferroc::fleet::setup_config::RoleFile::Target, true) => {
+                    backend.arm_target_with_consumption(request_id, approval)?
+                }
+            };
+            let mut session = if consumption_proof {
+                transport::HistorySession::new_with_consumption(backend, outbox)?
+            } else {
+                transport::HistorySession::new(backend, outbox)?
+            }
+            .with_completion(result)
+            .with_report_request_id(request_id);
+            if let Some(journal) = source_journal {
+                session = session.with_source_history(journal);
+            }
+            Some(session)
+        } else {
+            None
+        };
+        if let Some(history) = history {
+            return transport::run_with_history(runtime, creds, history, once).await;
         }
         return transport::run_with_setup(runtime, creds, &provision, once).await;
     }
@@ -162,6 +319,8 @@ async fn main() -> Result<()> {
     }
     let runtime = Arc::new(Runtime::new(policy));
     let is_relay = matches!(&cli.command, Commands::Relay { .. });
+    let (history_stop, history_stop_rx) = tokio::sync::watch::channel(false);
+    let history_retry_active = std::sync::atomic::AtomicBool::new(false);
     let run = async {
         match cli.command {
             #[cfg(feature = "fleet-core")]
@@ -174,6 +333,18 @@ async fn main() -> Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&ferroc::fleet::admin_cli::run(args)?)?
                 );
+            }
+            #[cfg(feature = "fleet-core")]
+            Commands::FleetOperatorDraft {
+                description,
+                request,
+            } => {
+                let value = match (description, request) {
+                    (Some(path), None) => ferroc::fleet::operator_approval::draft_pair(&path)?,
+                    (None, Some(path)) => ferroc::fleet::operator_approval::draft_request(&path)?,
+                    _ => anyhow::bail!("choose exactly one operator description or request"),
+                };
+                println!("{}", serde_json::to_string_pretty(&value)?);
             }
             #[cfg(feature = "fleet-core")]
             Commands::FleetDir(args) => {
@@ -197,11 +368,45 @@ async fn main() -> Result<()> {
                     )?)?
                 );
             }
+            #[cfg(feature = "fleet-core")]
+            Commands::FleetSourceHistory(args) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&ferroc::fleet::source_history_cli::run(
+                        &runtime, args
+                    )?)?
+                );
+            }
             Commands::Tools => println!(
                 "{}",
                 serde_json::to_string_pretty(&ferroc::runtime::tools())?
             ),
-            Commands::Stdio => ferroc::stdio::serve(runtime.clone()).await?,
+            Commands::Stdio {
+                #[cfg(feature = "fleet-core")]
+                fleet_setup,
+                #[cfg(feature = "fleet-core")]
+                home,
+            } => {
+                #[cfg(feature = "fleet-core")]
+                if let Some(path) = fleet_setup {
+                    let home = home.context("--home is required for explicit history MCP")?;
+                    let credentials = transport::load_credentials(&home.join("device.json"))
+                        .await?
+                        .context("existing paired credentials are required; stdio does not pair")?;
+                    let provision = Arc::new(ferroc::fleet::setup_config::SetupProvision::load(
+                        &path,
+                        &credentials.device_id,
+                    )?);
+                    ensure!(
+                        provision.mcp_history_requested(),
+                        "stdio --fleet-setup requires history.mcp enabled in the local provision"
+                    );
+                    runtime.open_fleet_history_mcp(provision, Arc::new(credentials))?;
+                }
+                // The common main epilogue stops and drains Runtime-owned work
+                // after EOF, a broken stdio pipe, or a tool-server error.
+                ferroc::stdio::serve(runtime.clone()).await?;
+            }
             Commands::Relay {
                 bind,
                 public_url,
@@ -211,6 +416,8 @@ async fn main() -> Result<()> {
                 fleet_setup,
                 #[cfg(feature = "fleet-core")]
                 fleet_data_config,
+                #[cfg(feature = "fleet-core")]
+                fleet_history,
             } => {
                 #[cfg(feature = "fleet-core")]
                 let routes = fleet_data_config
@@ -227,6 +434,8 @@ async fn main() -> Result<()> {
                 #[cfg(feature = "fleet-core")]
                 let router = if let Some(routes) = routes {
                     relay.router_with_approved_routes(routes)
+                } else if fleet_history {
+                    relay.router_with_history()
                 } else if fleet_setup {
                     relay.router_with_setup()
                 } else {
@@ -314,16 +523,29 @@ async fn main() -> Result<()> {
                     once,
                     #[cfg(feature = "fleet-core")]
                     fleet_setup,
+                    history_stop_rx,
+                    &history_retry_active,
                 )
                 .await?;
             }
         }
         Ok::<_, anyhow::Error>(())
     };
-    let result = if is_relay {
-        run.await
-    } else {
-        tokio::select! {r=run=>r,_=tokio::signal::ctrl_c()=>Ok(())}
+    let result = {
+        tokio::pin!(run);
+        if is_relay {
+            run.await
+        } else {
+            tokio::select! {
+                r = &mut run => r,
+                _ = tokio::signal::ctrl_c() => {
+                    if history_retry_active.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = history_stop.send(true);
+                        run.await
+                    } else { Ok(()) }
+                }
+            }
+        }
     };
     runtime.shutdown().await;
     result

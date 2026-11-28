@@ -3,15 +3,21 @@
 //! The relay/peer cannot mint authority here: every job, path, size and SHA come
 //! from the local setup file, and a round only starts after the normal setup
 //! handshake and relay ticket. No new service, listener or wire message.
+use super::protocol::{Direction, device_digest};
+#[cfg(any(windows, target_os = "linux"))]
+use super::source_task_journal::SourceTaskJournal;
 use super::{
-    job::{LeaseProfile, ValidatedGrant},
-    setup_config::{RoleFile, SetupProvision},
+    job::{LeaseProfile, MAX_IDEMPOTENCY_BYTES, MAX_PATH_BYTES},
+    setup_config::SetupProvision,
     setup_lease::SetupLease,
-    transfer_tasks::{TaskSnapshot, TransferTasks},
-    transport_driver::{TransferPlanSnapshot, run_leased_source},
+    transfer_tasks::{TaskObservationScope, TaskSnapshot, TransferTasks},
+    transport_driver::{
+        ResumeExecution, TransferPlanSnapshot, run_leased_source, run_resumed_source,
+    },
 };
 use crate::{protocol::ToolDefinition, runtime::Runtime};
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -28,15 +34,82 @@ pub(crate) struct ApprovedStart {
 
 /// Handoff from the live session to the waiting task: the SAME authenticated
 /// owner, its connection token and a plain copy of the local transfer plan.
+pub(crate) enum SourceOwner {
+    Fresh(Box<SetupLease>),
+    Recovery(Box<super::setup_resume::ResumeSetupLease>),
+}
+impl SourceOwner {
+    fn matches_local_round(&self, info: &super::setup_config::ProvisionedRound) -> bool {
+        let (grant, role, closed) = match self {
+            Self::Fresh(owner) => (owner.grant(), owner.role(), owner.is_closed()),
+            Self::Recovery(owner) => (owner.grant(), owner.role(), owner.is_closed()),
+        };
+        if closed || role != Direction::SourceToTarget || grant.digest() != info.proposal.digest() {
+            return false;
+        }
+        match (self, info.recovery.as_ref()) {
+            (Self::Fresh(_), None) => true,
+            (Self::Recovery(owner), Some(recovery)) => {
+                recovery.condition(&info.proposal).is_ok_and(|expected| {
+                    owner
+                        .condition()
+                        .is_some_and(|actual| actual.digest() == expected.digest())
+                })
+            }
+            _ => false,
+        }
+    }
+}
 pub(crate) struct SourceHandoff {
-    pub(crate) owner: SetupLease,
+    pub(crate) owner: SourceOwner,
     pub(crate) token: String,
     pub(crate) plan: TransferPlanSnapshot,
     pub(crate) stop: watch::Receiver<bool>,
 }
 
-struct RoundInfo {
-    grant: ValidatedGrant,
+/// Explicit request fields for a locally approved source job. This is a
+/// selector, not an issuer: every value must match exactly one preapproved
+/// round before the existing task path can be entered.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct TransferRequest {
+    pub(crate) source_device_id: String,
+    pub(crate) target_device_id: String,
+    pub(crate) source_path: String,
+    pub(crate) destination_path: String,
+    pub(crate) idempotency_key: String,
+    #[serde(default)]
+    pub(crate) timeout_ms: Option<u64>,
+}
+impl TransferRequest {
+    fn validate(&self) -> Result<([u8; 32], [u8; 32])> {
+        let source = device_digest(&self.source_device_id)?;
+        let target = device_digest(&self.target_device_id)?;
+        ensure!(source != target, "source and target devices must differ");
+        for path in [&self.source_path, &self.destination_path] {
+            ensure!(
+                !path.is_empty()
+                    && path.len() <= MAX_PATH_BYTES
+                    && !path.chars().any(char::is_control),
+                "invalid transfer request path"
+            );
+        }
+        ensure!(
+            !self.idempotency_key.is_empty()
+                && self.idempotency_key.len() <= MAX_IDEMPOTENCY_BYTES
+                && self
+                    .idempotency_key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)),
+            "invalid transfer request idempotency key"
+        );
+        Ok((source, target))
+    }
+    fn budget(&self) -> Result<Duration> {
+        let millis = self.timeout_ms.unwrap_or(300_000);
+        ensure!((1..=300_000).contains(&millis), "invalid transfer budget");
+        Ok(Duration::from_millis(millis))
+    }
 }
 
 /// Bounded local registry. Holds no raw records and never serializes a lease.
@@ -47,14 +120,54 @@ mod tests;
 pub(crate) struct McpTransfer {
     runtime: std::sync::Weak<Runtime>,
     tasks: TransferTasks,
-    rounds: HashMap<Uuid, RoundInfo>,
+    pub(crate) rounds: Arc<super::local_rounds::LocalRoundRegistry>,
     starts_tx: mpsc::UnboundedSender<ApprovedStart>,
     starts_rx: Mutex<Option<mpsc::UnboundedReceiver<ApprovedStart>>>,
     waiters: Mutex<HashMap<Uuid, oneshot::Sender<SourceHandoff>>>,
     active: Mutex<HashMap<Uuid, Uuid>>,
+    #[cfg(any(windows, target_os = "linux"))]
+    source_task_journal: Option<Arc<SourceTaskJournal>>,
 }
 
 impl McpTransfer {
+    pub(crate) fn read_remote_history_report(
+        &self,
+        request_id: Uuid,
+    ) -> Result<Option<super::source_task_journal::SourceRemoteHistoryReport>> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.source_task_journal
+                .as_ref()
+                .context("source task database not configured")?
+                .get_remote_history_report(request_id)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = request_id;
+            anyhow::bail!("source remote history unsupported on this platform")
+        }
+    }
+
+    pub(crate) fn read_history_query(
+        &self,
+        selector: super::history_query::HistoryTaskSelector,
+    ) -> Result<(
+        super::source_task_journal::SourceTaskHistory,
+        super::source_task_journal::SourceDatabaseBinding,
+    )> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.source_task_journal
+                .as_ref()
+                .context("current source history not configured")?
+                .read_history_query_bound(selector)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = selector;
+            anyhow::bail!("native history query unsupported on this platform")
+        }
+    }
     pub(crate) fn open(
         runtime: &Arc<Runtime>,
         provision: Arc<SetupProvision>,
@@ -63,22 +176,24 @@ impl McpTransfer {
         ensure!(capacity > 0, "invalid fleet MCP capacity");
         let plan = provision.transfer().context("no local transfer plan")?;
         ensure!(plan.mcp(), "MCP transfer not enabled locally");
-        let mut rounds = HashMap::new();
-        for (id, role, approval) in provision.rounds()? {
-            if role != RoleFile::Source {
-                continue;
-            }
-            let grant = approval.proposal.clone();
-            ensure!(
-                grant.lease_profile() == LeaseProfile::SingleOwner,
-                "MCP transfer requires the single-owner profile"
-            );
-            rounds.insert(id, RoundInfo { grant });
-        }
+        #[cfg(any(windows, target_os = "linux"))]
+        let source_task_journal = plan
+            .source_task_db()
+            .map(SourceTaskJournal::open)
+            .transpose()?
+            .map(Arc::new);
+        let rounds = provision.local_round_registry();
+        let original = rounds.sources()?;
         ensure!(
-            !rounds.is_empty(),
+            !original.is_empty(),
             "MCP transfer needs at least one source round"
         );
+        for round in &original {
+            ensure!(
+                round.proposal.lease_profile() == LeaseProfile::SingleOwner,
+                "MCP transfer requires the single-owner profile"
+            );
+        }
         let (starts_tx, starts_rx) = mpsc::unbounded_channel();
         Ok(Arc::new(Self {
             runtime: Arc::downgrade(runtime),
@@ -88,7 +203,20 @@ impl McpTransfer {
             starts_rx: Mutex::new(Some(starts_rx)),
             waiters: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
+            #[cfg(any(windows, target_os = "linux"))]
+            source_task_journal,
         }))
+    }
+    pub(crate) fn check_native_source_admission(
+        &self,
+        proposal: &super::job::ValidatedGrant,
+    ) -> Result<()> {
+        ensure!(
+            !self.starts_tx.is_closed(),
+            "native source task connection is gone"
+        );
+        self.tasks
+            .check_batch(std::slice::from_ref(proposal), Duration::from_millis(1))
     }
     /// The Runtime installs this SAME table as its lifecycle attachment.
     pub(crate) fn task_table(&self) -> TransferTasks {
@@ -101,6 +229,33 @@ impl McpTransfer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     }
+    /// Resolve explicit request fields against exactly one locally approved
+    /// source round. No grant, route ticket, target permission or task identity
+    /// is minted from the request.
+    pub(crate) fn send_file_request(&self, request: TransferRequest) -> Result<Uuid> {
+        let (source, target) = request.validate()?;
+        let budget = request.budget()?;
+        let matching = self
+            .rounds
+            .sources()?
+            .into_iter()
+            .filter(|info| {
+                let job = info.proposal.job();
+                job.source_device == source
+                    && job.target_device == target
+                    && job.source_path == request.source_path
+                    && job.destination_path == request.destination_path
+                    && job.idempotency_key == request.idempotency_key
+            })
+            .map(|round| round.id)
+            .collect::<Vec<_>>();
+        ensure!(
+            matching.len() == 1,
+            "request does not match exactly one locally approved source round"
+        );
+        self.send_file(matching[0], budget)
+    }
+
     /// Start a preapproved SOURCE round. Returns the local task id immediately;
     /// the task remains queued until the session delivers the authenticated owner.
     pub(crate) fn send_file(&self, round: Uuid, budget: Duration) -> Result<Uuid> {
@@ -130,28 +285,49 @@ impl McpTransfer {
             !budget.is_zero() && budget <= Duration::from_secs(300),
             "invalid transfer budget"
         );
-        let info = self
-            .rounds
-            .get(&round)
-            .context("round is not a locally approved source round")?;
+        let info = self.rounds.source(round)?;
+        let job_digest = info.proposal.grant().job_digest;
         ensure!(!active.contains_key(&round), "round already started");
         let (tx, rx) = oneshot::channel();
         let runtime = self.runtime.clone();
+        let recovery = info.recovery.clone();
+        #[cfg(any(windows, target_os = "linux"))]
+        let source_journal = self.source_task_journal.clone();
         let task = self
             .tasks
-            .launch(info.grant.clone(), budget, move |_cancel| async move {
+            .launch(info.proposal.clone(), budget, move |_cancel| async move {
                 let handoff: SourceHandoff =
                     rx.await.context("transfer owner was never delivered")?;
                 let runtime = runtime.upgrade().context("Runtime gone")?;
-                run_leased_source(
-                    runtime,
-                    handoff.owner,
-                    handoff.token,
-                    handoff.plan,
-                    budget,
-                    handoff.stop,
-                )
-                .await
+                match (handoff.owner, recovery) {
+                    (SourceOwner::Fresh(owner), None) => {
+                        Box::pin(run_leased_source(
+                            runtime,
+                            *owner,
+                            handoff.token,
+                            handoff.plan,
+                            budget,
+                            handoff.stop,
+                        ))
+                        .await
+                    }
+                    (SourceOwner::Recovery(owner), Some(recovery)) => {
+                        let execution = ResumeExecution::new(recovery);
+                        #[cfg(any(windows, target_os = "linux"))]
+                        let execution = execution.with_source_journal(source_journal);
+                        Box::pin(run_resumed_source(
+                            runtime,
+                            *owner,
+                            handoff.token,
+                            handoff.plan,
+                            execution,
+                            budget,
+                            handoff.stop,
+                        ))
+                        .await
+                    }
+                    _ => anyhow::bail!("MCP source handoff mode mismatch"),
+                }
             })?;
         ensure!(
             self.waiters
@@ -161,6 +337,25 @@ impl McpTransfer {
                 .is_none(),
             "round waiter already present"
         );
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(journal) = &self.source_task_journal {
+            let snapshot = self.tasks.get(task)?;
+            if let Err(error) = journal.record(&snapshot, job_digest) {
+                self.waiters
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&round);
+                let _ = self.tasks.request_cancel(task);
+                return Err(error);
+            }
+            let journal = Arc::clone(journal);
+            let tasks = self.tasks.clone();
+            tokio::spawn(async move {
+                if let Ok(snapshot) = tasks.wait(task).await {
+                    let _ = journal.record(&snapshot, job_digest);
+                }
+            });
+        }
         active.insert(round, task);
         Ok(task)
     }
@@ -173,13 +368,23 @@ impl McpTransfer {
         let mut grants = Vec::with_capacity(rounds.len());
         for round in rounds {
             ensure!(!active.contains_key(round), "round already started");
-            grants.push(
-                self.rounds
-                    .get(round)
-                    .context("round is not a locally approved source round")?
-                    .grant
-                    .clone(),
-            );
+            let info = self.rounds.source(*round)?;
+            if info.recovery.is_some() {
+                #[cfg(any(windows, target_os = "linux"))]
+                {
+                    let recovery = info
+                        .recovery
+                        .as_ref()
+                        .context("local recovery selection missing")?;
+                    self.source_task_journal
+                        .as_ref()
+                        .context("MCP recovery source journal missing")?
+                        .check_recovery_start(&recovery.source_history_input(&info.proposal)?)?;
+                }
+                #[cfg(not(any(windows, target_os = "linux")))]
+                anyhow::bail!("MCP recovery unsupported");
+            }
+            grants.push(info.proposal.clone());
         }
         self.tasks.check_batch(&grants, budget)
     }
@@ -222,6 +427,17 @@ impl McpTransfer {
             (1..=8).contains(&rounds.len()),
             "sync_dir needs 1..=8 preapproved rounds"
         );
+        for round in rounds {
+            let info = self.rounds.source(*round)?;
+            ensure!(
+                info.recovery.is_none(),
+                "MCP recovery requires a single send_file round"
+            );
+            ensure!(
+                !info.dynamic,
+                "native fresh approval requires a single send_file round"
+            );
+        }
         let mut unique = std::collections::HashSet::new();
         ensure!(
             rounds.iter().all(|r| unique.insert(*r)),
@@ -287,6 +503,20 @@ impl McpTransfer {
     /// Deliver the live owner to the waiting task. Returns false when the task is
     /// already gone (cancelled/failed); the caller then closes the owner.
     pub(crate) fn deliver(&self, round: Uuid, handoff: SourceHandoff) -> bool {
+        let task = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|active| active.get(&round).copied());
+        let allowed = task.is_some_and(|task| self.start_allowed(round, task))
+            && self
+                .rounds
+                .source(round)
+                .is_ok_and(|info| handoff.owner.matches_local_round(&info));
+        if !allowed {
+            self.abandon(round);
+            return false;
+        }
         let sender = self
             .waiters
             .lock()
@@ -296,6 +526,24 @@ impl McpTransfer {
             Some(tx) => tx.send(handoff).is_ok(),
             None => false,
         }
+    }
+    /// Observe only this Runtime's retained task table, never historical DTOs.
+    /// The session tracks this observer in its existing transfer JoinSet.
+    pub(crate) async fn wait_current_completion(
+        &self,
+        task: Uuid,
+    ) -> Result<super::source::PeerCommitObservation> {
+        let snapshot = self.tasks.wait(task).await?;
+        ensure!(
+            snapshot.observation_scope == TaskObservationScope::CurrentRuntime
+                && snapshot.source_history.is_none()
+                && snapshot.phase == super::transfer_tasks::TaskPhase::PeerReportedCompleted
+                && snapshot.failure.is_none(),
+            "MCP source task did not complete locally"
+        );
+        snapshot
+            .peer_observation
+            .context("MCP source task has no live peer observation")
     }
     /// Setup failed or the owner never became usable: drop the waiter so the
     /// task reports failure instead of hanging.
@@ -311,8 +559,50 @@ impl McpTransfer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&round);
     }
+    fn historical_snapshot(history: super::source_task_journal::SourceTaskHistory) -> TaskSnapshot {
+        TaskSnapshot {
+            id: history.task_id,
+            observation_scope: TaskObservationScope::SourceHistory,
+            transfer_id: history.transfer_id,
+            file_id: history.file_id,
+            phase: history.phase,
+            planned_bytes: history.planned_bytes,
+            encoded_bytes: history.encoded_bytes,
+            peer_reported_coverage_bytes: history.peer_reported_coverage_bytes,
+            peer_reported_committed_bytes: history.peer_reported_committed_bytes,
+            peer_observation: None,
+            failure: history.failure,
+            remote_cleanup_confirmed: history.remote_cleanup_confirmed,
+            source_history: Some(history),
+        }
+    }
+
     pub(crate) fn get(&self, id: Uuid) -> Result<TaskSnapshot> {
-        self.tasks.get(id)
+        match self.tasks.get(id) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(memory_error) => {
+                #[cfg(any(windows, target_os = "linux"))]
+                if let Some(journal) = &self.source_task_journal
+                    && let Some(history) = journal.get(id)?
+                {
+                    return Ok(Self::historical_snapshot(history));
+                }
+                Err(memory_error)
+            }
+        }
+    }
+
+    /// Read source-side history by stable job keys after a task id is no
+    /// longer available. This remains local and historical; it cannot query or
+    /// reconstruct a target receipt or live peer observation.
+    pub(crate) fn get_by_job(&self, transfer_id: Uuid, file_id: Uuid) -> Result<TaskSnapshot> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(journal) = &self.source_task_journal
+            && let Some(history) = journal.get_by_job(transfer_id, file_id)?
+        {
+            return Ok(Self::historical_snapshot(history));
+        }
+        anyhow::bail!("unknown source task job")
     }
     pub(crate) fn cancel(&self, id: Uuid) -> Result<bool> {
         let cancelled = self.tasks.request_cancel(id)?;
@@ -337,10 +627,7 @@ impl McpTransfer {
     /// instead of starting DATA after the operator cancelled. Returns false for
     /// an unstarted/already-terminal task or repeated request; unknown rounds error.
     pub(crate) fn cancel_round(&self, round: Uuid) -> Result<bool> {
-        ensure!(
-            self.rounds.contains_key(&round),
-            "round is not a locally approved source round"
-        );
+        self.rounds.source(round)?;
         let task = self
             .active
             .lock()
@@ -369,10 +656,7 @@ impl McpTransfer {
         let mut unique = std::collections::HashSet::new();
         for round in rounds {
             ensure!(unique.insert(*round), "cancel batch rounds must be unique");
-            ensure!(
-                self.rounds.contains_key(round),
-                "round is not a locally approved source round"
-            );
+            self.rounds.source(*round)?;
         }
         let mut n = 0;
         for round in rounds {
@@ -382,16 +666,20 @@ impl McpTransfer {
         }
         Ok(n)
     }
-    /// Session end: drop every pending waiter so tasks fail instead of hanging.
-    pub(crate) fn abandon_all(&self) {
+    /// This session cannot resume its one-shot task queue. Stop admission and
+    /// drain actual MCP workers, not only pending waiters or session observers.
+    /// Terminal observations remain readable; remote cleanup is not implied.
+    pub(crate) async fn stop_session(&self) -> Result<()> {
+        self.tasks.shutdown().await?;
         self.waiters
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_err(|_| anyhow::anyhow!("MCP transfer waiters poisoned"))?
             .clear();
         self.active
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_err(|_| anyhow::anyhow!("MCP transfer registry poisoned"))?
             .clear();
+        Ok(())
     }
 }
 
@@ -401,18 +689,26 @@ pub(crate) fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "send_file".into(),
-            description: "Start one PREAPPROVED local source round; returns a local task id. No remote grant or path authority.".into(),
-            input_schema: serde_json::json!({"type":"object","properties":{"roundId":s,"timeoutMs":n},"required":["roundId"]}),
+            description: "Start one locally approved source round: fresh or one explicitly configured recovery. Select by roundId or exact device/path/idempotency fields; no grants or target authority are minted.".into(),
+            input_schema: serde_json::json!({"type":"object","properties":{"roundId":s,"sourceDeviceId":s,"targetDeviceId":s,"sourcePath":s,"destinationPath":s,"idempotencyKey":s,"timeoutMs":n},"oneOf":[{"required":["roundId"]},{"required":["sourceDeviceId","targetDeviceId","sourcePath","destinationPath","idempotencyKey"]}]}),
         },
         ToolDefinition {
             name: "sync_dir".into(),
-            description: "Start 1..=8 PREAPPROVED local source rounds; this is not a directory scan, diff, overwrite or delete.".into(),
+            description: "Start 1..=8 preapproved fresh source rounds. Recovery uses single send_file; this is not a directory scan, diff, overwrite or delete.".into(),
             input_schema: serde_json::json!({"type":"object","properties":{"rounds":{"type":"array","items":s,"minItems":1,"maxItems":8},"timeoutMs":n},"required":["rounds"]}),
         },
         ToolDefinition {
             name: "transfer_get".into(),
-            description: "Read one local task snapshot. Peer observation is a peer statement, not remote disk proof.".into(),
-            input_schema: serde_json::json!({"type":"object","properties":{"taskId":s},"required":["taskId"]}),
+            description: "Read a local task snapshot by taskId or transferId+fileId, or one persisted source remote-history report by historyRequestId (requires sourceTaskDb). The report is historical, not a network query or DATA ACK proof.".into(),
+            input_schema: serde_json::json!({
+                "type":"object",
+                "properties":{"taskId":s,"transferId":s,"fileId":s,"historyRequestId":s},
+                "oneOf":[
+                    {"required":["taskId"],"not":{"required":["historyRequestId"]}},
+                    {"required":["transferId","fileId"],"not":{"required":["historyRequestId"]}},
+                    {"required":["historyRequestId"],"properties":{"historyRequestId":s},"additionalProperties":false}
+                ]
+            }),
         },
         ToolDefinition {
             name: "transfer_cancel".into(),

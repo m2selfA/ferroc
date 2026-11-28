@@ -1,6 +1,19 @@
 # Resume chain — signed condition, source prefix, Runtime approval, target admission
 
-Current353 adds an explicitly approved Windows stock CLI process-crash/restart path: actual schema12 checkpoint, independently stopped old source/target, fresh processes and grant, same original stage, schema13 migration and suffix-only pump to complete receipt/SQL/SHA equality. It is one-host loopback/single lineage; Linux retained publication, two-host/GUI/MCP recovery and repeated lineage remain unqualified. See [the stock restart report](fleet-stock-restart.md) and `artifacts/fleet-p1/stock-restart-20261118/v3/acceptance.json`. All older sections below describe their own historical phase; newer source never inherits their qualification.
+Current353 adds the explicitly approved Windows stock CLI process-crash/restart path. The current uncommitted 3dv0 candidate separately adds Linux named-stage publication, a v7 same-host stock restart, and a v5 repeated-recovery stock fixture with two successive interruptions across three recovery generations. The v5 result is 128 MiB with 4 MiB checkpoint cadence, schema13 four-row history, fresh per-generation JobSpec identities, source/target receipt parity and zero live debt. It remains one same-host named-stage result, not two-host/GUI/MCP recovery, power-loss durability, automatic reconnect or production qualification. See [the stock restart report](fleet-stock-restart.md), `artifacts/3dv0-main-development/repeated-recovery-v5/run-128m-f10/verification.json`, and the historical/native reports below. All older sections below describe their own historical phase; newer source never inherits their qualification.
+
+## Newer explicit MCP recovery entry
+
+The newer `mcp-recovery-entry-v1` candidate qualifies a separate128 MiB same-host
+stock OAuth MCP run: each of three source recovery rounds needs an explicit
+`send_file`, and independently approved targets preserve the original named
+stage/schema13 chain. Source journal eligibility is read-only until the actual
+BOTH-proof owner arrives; metadata does not supply recovery authority. Its4/8/12
+MiB prefixes, dual receipts, MCP current/history separation, target SQL/SHA,
+zero live debt and exact platform gates are recorded in
+[the dedicated report](fleet-mcp-recovery.md). Historical automatic-stock results
+above keep their own no-MCP boundary; auto reconnect, two-host/GUI and production
+remain open.
 
 ## Historical348 — actual PreparedSetup ephemeral to typed resume authentication
 
@@ -8,7 +21,7 @@ Exact archive `15c9eeed1d3de5dd21ece605d209e6aa5fb63ac3796421bf2c5820774b699dfd`
 
 Native Windows **62/0/0**, docs101; Linux **62/0/0**, docs97. Unique groups are8 new/19 existing setup/13 typed lease/13 issuance/9 condition. New cases cover genuine three-phase ephemeral AEAD using two encrypted IdentityStores/Runtime signatures, either missing/bad proof, role swap, ordinary-auth substitution, another checkpoint revision, another actual setup ephemeral, corrupt original auth and expired grant. Source/target signing remains independently owned. Node/OpenSSL re-encodes3 canonical messages/verifies2 actual Runtime signatures with actual setup public keys; old checkpoint is explicitly PUBLIC synthetic, NOT real recovered stage evidence. Ten independent posterior corruptions rejected per platform; controller independently revalidated Linux archive `22681351...4b31b7`, original ELF `0eac9d4a...1d38a9`, raw logs/exports/source. Main194 code matches archive after merge; fresh owner/API behavior not replaced.
 
-This CORE API alone does **not** recheck live Runtime/IdentityStore, hold routes/target files/DB/cursor, or perform stock restart. At that milestone, the next350 Runtime lifecycle owner was isolated; its later qualification is recorded separately below. Linux retained publication is still CLOSED: five independent native C controls show O_TMPFILE FDlink0→1 versus retained-name1→2, name rename/substitute and link-then-unlink hazards, and EEXIST no-clobber. They reject naive shortcuts, not prove no safe design exists; Rust guards remain unchanged. Evidence `artifacts/fleet-p1/setup-resume-auth-20261118/v1/merge-audit.json` and `artifacts/fleet-p1/linux-retained-link-probe-20261118/acceptance.json`.
+This CORE API alone does **not** recheck live Runtime/IdentityStore, hold routes/target files/DB/cursor, or perform stock restart. At that milestone, the next350 Runtime lifecycle owner was isolated; its later qualification is recorded separately below. The historical native C controls documented here remain valid for their original narrow question: anonymous FD linking and retained-name identity hazards do not prove a publish design by themselves. The current 3dv0 candidate has since added a separate named-stage publication path and passed a Linux stock cross-process restart; see `fleet-stock-restart.md` and `artifacts/3dv0-main-development/linux-retained-publish-v1/`. Evidence `artifacts/fleet-p1/setup-resume-auth-20261118/v1/merge-audit.json` and `artifacts/fleet-p1/linux-retained-link-probe-20261118/acceptance.json`.
 
 ## Historical350 — Runtime-bound resume crypto owner
 
@@ -28,7 +41,22 @@ Archive `e03cbcaf5e016bcaf4a35e640c4bd8710e4519f479b69dd5d3aaca24e31b331c`, 347 
 - Linux four loop cases:0B,8B prefix3,131073B prefix101,8MiB prefix65536. Actual DATA/FINISH reaches seal+intent, then named publication explicitly refuses. Full stage bytes and byte/slot debt retained, no receipt/target. Image d97a6c24...f855. There is no separate Linux per-case JSON; this is passed native loop/assertions, not published-file evidence.
 - Different but BOTH-valid condition bases reject before suffix on both platforms, original stage/row unchanged and full debt retained.
 
-All are PUBLIC fixture keys/local synthetic clocks, **one process with real TCP/WS**, not stock setup/three CLI processes/restart/two-host or release qualification. Complete347 archiveb7b8cb3f...96a53f later passed Windows1001/0/39,default63/0/2,docs100/0/0,Node5/CI13 and11-control/member-by-target posterior; this is NOT complete348 qualification. Linux complete347 was rejected837/1/24 at allocation readiness(30s); original ELF4e28a44c...c0d502/log preserved, one unchanged-budget isolated1/0/0 in2.82s does not repair full failure. Missing Linuxdefault62/docs96/Node5/CI13 passed as supplemental only. Root cause is OPEN, no CPU/IO/lock attribution proven. Linux retained publication remains closed. First independent-auditor revision had an indentation error before execution; retained as post-v1-rejected, corrected script passes all controls. Evidence: `artifacts/fleet-p1/resume-ws-pump-20261118/v1/acceptance.json`.
+All are PUBLIC fixture keys/local synthetic clocks, **one process with real TCP/WS**, not stock setup/three CLI processes/restart/two-host or release qualification **at that historical stage**. Complete347 archiveb7b8cb3f...96a53f later passed Windows1001/0/39,default63/0/2,docs100/0/0,Node5/CI13 and11-control/member-by-target posterior; this is NOT complete348 qualification. Linux complete347 was rejected837/1/24 at allocation readiness(30s); original ELF4e28a44c...c0d502/log preserved, one unchanged-budget isolated1/0/0 in2.82s did not repair that historical full failure. Missing Linuxdefault62/docs96/Node5/CI13 passed as supplemental only. Root cause was OPEN for that historical round, with no CPU/IO/lock attribution proven there. Later 3dv0 candidate evidence separately closed Linux named-stage publication and one stock cross-process restart; it did not upgrade this old archive. First independent-auditor revision had an indentation error before execution; retained as post-v1-rejected, corrected script passes all controls. Evidence: `artifacts/fleet-p1/resume-ws-pump-20261118/v1/acceptance.json`.
+
+### #91 allocation readiness diagnostic (2026-11-28)
+
+The historical complete347 Linux failure remains **837 passed / 1 failed / 24 ignored**. Its original failure archive is `artifacts/fleet-p1/resume-ws-full-20261118/linux-rejected.tar.gz`; the pump acceptance linked above is a different evidence package. The recovered logs establish a 30-second readiness timeout, but discarded child output prevents attribution. Neither the historical same-image isolated pass nor this new diagnostic closes that failure.
+
+The isolated diagnostic uses source archive `b7b8cb3f822276d6b8d8244c6a75e14de00a2f7081cbec4b78fab0f6b096a53f`. All 347 inputs were checked: 346 remain byte-identical; only `src/fleet/allocation_tests.rs` gained child/parent phase and timeout diagnostics. The instrumented file SHA is `3fd949c250a348e47b109fa2bb5b72763010da499f5976c4c61001a4bb6ceda5`. After accounting for original CRLF versus candidate LF, the original test assertion body is unchanged; both 30-second deadlines and 10ms polling are retained. Canonical Rust source was not modified.
+
+- `run-v3`: isolated test **1/0/0**, 861 filtered, Cargo exit 0. All three modes (`reserved`, `created`, `bound`) reached ready in approximately 10ms and exited with fixture code 23. The trace audit passed **27** checks.
+- `run-v4`: debug `cargo test --locked --offline --all-features --all-targets`, with `RUST_TEST_THREADS` unset. All **17 targets** completed: **900/0/25** total, library **838/0/24**, Cargo exit 0. Its log SHA is `2ba7d216e2b3d5b20a952b7c07eae95586bc0c22418056aad43c47a578077f86`.
+- The nine full-run traces are six child files plus three allocation-parent files. Unchanged `reconcile_tests.rs` also invokes the same ignored allocation helper for all three modes and inherits the trace environment; its parent is not instrumented. The extra child files therefore do not imply duplicate execution of the allocation test.
+- Full-run audit v3 passed **57 predicates**. The separate post-seal verifier rehashed **69 distinct files** (46 run files, 17 full-run images, the isolated-control image, three input artifacts and two sealed roots), rechecked the 347 candidate inputs, independently recounted the target summaries, and rejected **8** counterfactual controls.
+
+No readiness timeout was reproduced. Original runner metadata has not been recovered; `pack.json` is a source-pack record with `packed-not-executed` status. The instrumented candidate and new environment can change scheduling, so this is not an exact historical runner replay and supplies no CPU, I/O, lock or product root-cause attribution. **#91 stays pending**. A further causal investigation needs the original execution conditions or a captured timeout with the missing phase evidence; passing runs alone cannot satisfy that task.
+
+Evidence root: `artifacts/3dv0-main-development/allocation-readiness-91-v1/`. New diagnostic acceptance: `run-v4/diagnostic-acceptance-v1.json`, SHA `52d0b70d92f3cfc0b3e1e1d43fb78b9eccd252e71f9563de3d8645185037870f`; manifest: `run-v4/artifact-manifest-v1.json`; independent readback: `run-v4/postseal-readback-v1.json`. Existing historical acceptance ledgers are unchanged. Rejected launcher/compile runs, checker false rejections and orchestration failures remain separately recorded. Specifically, full-run audit v2 counted child events as child files; the shell `rg` no-match exit was a separate observation error. The earlier trace-v1 PID-format attribution was withdrawn in its correction receipt because the checker source had not been preserved.
 
 ## 1. Condition and proof canonical bytes
 
@@ -304,9 +332,7 @@ Interrupted row/schema13/full debt remain. Error is NOT rollback or auto retry.
 These are SAME-PROCESS stopped-creators/new-host-owner native components with
 fresh dual-proof fixture identities. They are NOT stock agent process restart,
 remote completion, GUI/two-host resume, source cursor or operational enrollment.
-Only ONE migration lineage is supported; a second interruption cannot auto-resume
-from the new Snapshot. External/mmap writers remain possible, so verified prefix
-is a historical read sequence and final full SHA/permissions checks still apply.
+In this historical 340-input archive, only ONE migration lineage was supported; a second interruption could not auto-resume from the new Snapshot. The current v5 working-tree implementation adds bounded compact history pointers for repeated explicit generations; it does not turn historical metadata into a live owner or a general automatic-reconnect mechanism. External/mmap writers remain possible, so verified prefix is a historical read sequence and final full SHA/permissions checks still apply.
 
 ## 10. Actual LOCAL source prefix/cursor (345, merged; no window/network)
 
@@ -423,7 +449,7 @@ bad test. 3dv0v1 was independently rejected before tests because offline cache
 lacked zerocopy-derive0.8.63; original logs/runner/source archived, no network
 fetch/toolchain/service change. v2/v3 reuse installed delta cache after its full
 345c run finished. v1/v2 source/images/logs stay separate and are not counted as
-complete passes. No network/stock restart or Linux retained publish claim.
+complete passes. Those historical rounds carried no network/stock restart or Linux retained-publish claim.
 
 ## Remaining boundary
 
@@ -431,11 +457,10 @@ Local dual-proof source prefix SHA/cursor and actual target continuation are
 implemented; paired actual Files and bound resume-base READY/logical-offset ACK
 window are native-verified as above. At this historical345/346 boundary the WS pumps were not connected to
 resume READY/ACK and stock recovery setup/process restart was absent. Later347
-closed the one-process WS path; current353 separately verifies the explicit
-Windows stock process-restart path described at the top, without inheriting
-qualification for Linux retained publication or two-host recovery.
-Linux retained named publication, repeated recovery lineage, QUIC/NAT,
-operations signing, two-host GUI and production qualification remain separate.
+closed the one-process WS path; current353 verifies the Windows stock process-
+restart path, and the 3dv0 follow-up verifies one Linux same-host stock
+process-restart lineage. Neither result qualifies repeated lineage, two-host
+recovery, GUI/MCP restart, QUIC/NAT or production deployment.
 No existing anonymous debt is converted or forgiven. Prefixes and receipts
 remain historical observations, not exclusion of external/mmap writers. Full345c unfiltered regression passed independently with EXACT archive
 `c2c78eb4...7b9c8`: Windows980/0/39 +63/0/2 +100/0/0; Linux879/0/25 +62/0/2

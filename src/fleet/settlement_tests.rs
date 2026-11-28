@@ -403,6 +403,40 @@ fn native_eight_mib_data_to_final_ack_is_local_component_not_network() {
     );
 }
 
+#[test]
+fn local_history_is_fenced_local_evidence_and_never_ack_reconciliation() {
+    let (_t, p, r) = fixture();
+    let h = r.open_fleet_host(&p, InventoryLimits::default()).unwrap();
+    let pending = observed(&h, &p, b"abc");
+    let key = JobKey::from_job(pending.snapshot().job());
+
+    let before = h.observe_local_history(&key).unwrap().unwrap();
+    assert!(!before.target_settled_locally());
+    assert!(before.receipt().is_none());
+    assert_eq!(
+        before.remote_ack_delivery(),
+        crate::fleet::journal::RemoteAckDelivery::Unknown
+    );
+
+    let settled = pending.settle_local().unwrap();
+    let after = h.observe_local_history(&key).unwrap().unwrap();
+    assert!(after.target_settled_locally());
+    assert_eq!(after.phase(), Phase::Completed);
+    assert_eq!(after.receipt(), Some(settled.receipt()));
+    assert_eq!(after.job_key(), &key);
+    assert_eq!(
+        after.job_digest(),
+        settled.snapshot().job().digest().unwrap()
+    );
+
+    let json = serde_json::to_value(&after).unwrap();
+    assert_eq!(json["targetSettledLocally"], true);
+    assert_eq!(json["remoteAckDelivery"], "unknown");
+    assert!(json.get("sourcePath").is_none());
+    assert!(json.get("destinationPath").is_none());
+    assert!(json.get("stage").is_none());
+}
+
 fn observed<'h, 'r>(h: &'h FleetHost<'r>, p: &Path, data: &[u8]) -> ReceiptedCandidate<'h, 'r> {
     renamed(h, p, data).record_target_observation().unwrap()
 }

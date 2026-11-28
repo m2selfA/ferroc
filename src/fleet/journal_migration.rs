@@ -1,11 +1,24 @@
 //! Schema13 atomic metadata handoff. No File, receiver, coverage or IO permission.
-//! One explicit lineage only. The future live admission must consume a freshly
-//! approved dual-signed session and recheck File/parent/prefix under the gate.
+//! Bounded migration history supports repeated explicit recovery generations.
+//! Each live admission still consumes a freshly approved dual-signed session
+//! and rechecks File/parent/prefix under the gate.
 use super::*;
 use crate::fleet::{
     job::{FileGrant, LeaseProfile, ValidatedGrant},
     resume_condition::ResumeProposal,
 };
+use sha2::{Digest, Sha256};
+
+pub(super) const MAX_MIGRATION_HISTORY: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MigrationHistory {
+    transaction: Uuid,
+    old_key: JobKey,
+    new_key: JobKey,
+    link_digest: [u8; 32],
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,9 +34,49 @@ pub(super) struct MigrationLink {
     checkpoint: PrefixCheckpoint,
     condition_digest: [u8; 32],
 }
+impl MigrationHistory {
+    fn from_link(link: &MigrationLink) -> Result<Self> {
+        Ok(Self {
+            transaction: link.transaction,
+            old_key: JobKey::from_job(&link.old_job),
+            new_key: JobKey::from_job(&link.new_job),
+            link_digest: link.digest()?,
+        })
+    }
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.transaction.is_nil()
+                && self.old_key != self.new_key
+                && self.link_digest != [0; 32],
+            "invalid migration history pointer"
+        );
+        Ok(())
+    }
+    fn matches(&self, link: &MigrationLink) -> Result<bool> {
+        Ok(self.transaction == link.transaction
+            && self.old_key == JobKey::from_job(&link.old_job)
+            && self.new_key == JobKey::from_job(&link.new_job)
+            && self.link_digest == link.digest()?)
+    }
+    fn peer_key(&self, current: &JobKey) -> Result<JobKey> {
+        ensure!(
+            *current == self.old_key || *current == self.new_key,
+            "migration history endpoint mismatch"
+        );
+        Ok(if *current == self.old_key {
+            self.new_key.clone()
+        } else {
+            self.old_key.clone()
+        })
+    }
+}
 impl MigrationLink {
     pub(super) fn origin(&self) -> &StageReference {
         &self.origin
+    }
+    fn digest(&self) -> Result<[u8; 32]> {
+        let bytes = serde_json::to_vec(self)?;
+        Ok(<[u8; 32]>::from(Sha256::digest(bytes)))
     }
     pub(super) fn validate(&self, s: &Snapshot) -> Result<()> {
         self.origin.validate()?;
@@ -45,6 +98,7 @@ impl MigrationLink {
                 && a.file_id().is_some()
                 && a.database_id().is_some()
                 && a.database_parent_id().is_some()
+                && JobKey::from_job(&self.old_job) != JobKey::from_job(&self.new_job)
                 && self.origin.reserved_bytes() == self.old_job.bytes_total
                 && self.old_revision > self.checkpoint.revision()
                 && self.old_revision < i64::MAX as u64
@@ -54,9 +108,17 @@ impl MigrationLink {
         let state = s
             .retained_stage()
             .context("migration retained state missing")?;
-        if s.version == 10 {
+        let current = JobKey::from_job(s.job());
+        let old_key = JobKey::from_job(&self.old_job);
+        let new_key = JobKey::from_job(&self.new_job);
+        ensure!(
+            current == old_key || current == new_key,
+            "migration row is not an endpoint"
+        );
+        if current == old_key {
             ensure!(
-                s.job().digest()? == self.old_job.digest()?
+                s.version == 10
+                    && s.job().digest()? == self.old_job.digest()?
                     && s.owner() == self.owner
                     && s.revision() == self.old_revision + 1
                     && s.phase() == Phase::Interrupted
@@ -95,23 +157,97 @@ impl MigrationLink {
         }
         Ok(())
     }
+    fn peer_has_link(peer: &Snapshot, link: &MigrationLink) -> Result<bool> {
+        let Some(state) = peer.retained_stage() else {
+            return Ok(false);
+        };
+        if state.migration.as_deref() == Some(link) {
+            return Ok(true);
+        }
+        for history in &state.migration_history {
+            if history.matches(link)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// Historical observation must validate the entire reachable migration
+    /// component in the SAME read transaction, not only this row's neighbours.
+    /// Reuse each edge's existing full JobSpec/digest and reciprocal checks.
+    /// A bounded worklist avoids recursion, duplicated snapshots and cycles.
+    pub(super) fn check_observed_chain(c: &Connection, first: &Snapshot) -> Result<()> {
+        let mut pending = std::collections::VecDeque::new();
+        let mut seen = std::collections::HashSet::new();
+        let first_key = JobKey::from_job(first.job());
+        seen.insert(first_key.id());
+        pending.push_back(first_key);
+        while let Some(key) = pending.pop_front() {
+            let row = Journal::load_one(c, &key)?.context("observed migration row missing")?;
+            Self::check_pair(c, &row)?;
+            let Some(state) = row.retained_stage() else {
+                continue;
+            };
+            let Some(link) = state.migration.as_deref() else {
+                continue;
+            };
+            let current = JobKey::from_job(row.job());
+            let old = JobKey::from_job(&link.old_job);
+            let new = JobKey::from_job(&link.new_job);
+            let mut neighbours = vec![if current == old { new } else { old }];
+            for history in &state.migration_history {
+                neighbours.push(history.peer_key(&current)?);
+            }
+            for peer in neighbours {
+                if !seen.contains(&peer.id()) {
+                    ensure!(
+                        seen.len() < MAX_JOBS,
+                        "observed migration component exceeds journal budget"
+                    );
+                    seen.insert(peer.id());
+                    pending.push_back(peer);
+                }
+            }
+        }
+        Ok(())
+    }
     pub(super) fn check_pair(c: &Connection, s: &Snapshot) -> Result<()> {
-        let Some(link) = s.retained.as_ref().and_then(|r| r.migration.as_ref()) else {
+        let Some(state) = s.retained.as_ref() else {
             return Ok(());
         };
-        let old = s.version == 10;
-        let peer = Journal::load_one(
-            c,
-            &JobKey::from_job(if old { &link.new_job } else { &link.old_job }),
-        )?
-        .context("migration peer missing")?;
-        ensure!((peer.version == 10) != old, "migration peer role mismatch");
-        let other = peer
-            .retained
-            .as_ref()
-            .and_then(|r| r.migration.as_ref())
-            .context("migration backlink missing")?;
-        ensure!(other == link, "migration reciprocal link mismatch");
+        let Some(link) = state.migration.as_deref() else {
+            ensure!(
+                state.migration_history.is_empty(),
+                "migration history has no current link"
+            );
+            return Ok(());
+        };
+        let current = JobKey::from_job(s.job());
+        let old_key = JobKey::from_job(&link.old_job);
+        let new_key = JobKey::from_job(&link.new_job);
+        ensure!(
+            current == old_key || current == new_key,
+            "migration row is not an endpoint"
+        );
+        let peer_key = if current == old_key { new_key } else { old_key };
+        let peer = Journal::load_one(c, &peer_key)?.context("migration peer missing")?;
+        ensure!(
+            Self::peer_has_link(&peer, link)?,
+            "migration reciprocal link mismatch"
+        );
+        for history in &state.migration_history {
+            history.validate()?;
+            let historical_peer_key = history.peer_key(&current)?;
+            let historical_peer = Journal::load_one(c, &historical_peer_key)?
+                .context("historical migration peer missing")?;
+            let historical_link = historical_peer
+                .retained_stage()
+                .and_then(|r| r.migration.as_deref())
+                .context("historical migration anchor missing")?;
+            ensure!(
+                history.matches(historical_link)?,
+                "historical migration reciprocal link mismatch"
+            );
+        }
         Ok(())
     }
 }
@@ -198,10 +334,20 @@ impl Journal<'_> {
             "migration needs exact recovered precommit row"
         );
         let state = old.retained.as_ref().context("retained opt-in missing")?;
-        ensure!(
-            state.migration.is_none(),
-            "repeated migration lineage unsupported"
-        );
+        let mut history = state.migration_history.clone();
+        if let Some(previous) = state.migration.as_deref() {
+            ensure!(
+                JobKey::from_job(&previous.new_job) == *key,
+                "migration successor key differs from selected row"
+            );
+            ensure!(
+                history.len() < MAX_MIGRATION_HISTORY,
+                "migration history exhausted"
+            );
+            history.push(MigrationHistory::from_link(previous)?);
+        } else {
+            ensure!(history.is_empty(), "migration history has no current link");
+        }
         let cp = state
             .checkpoint()
             .context("durable checkpoint missing")?
@@ -281,6 +427,7 @@ impl Journal<'_> {
                 enabled_revision: 1,
                 checkpoint: None,
                 migration: Some(Box::new(link.clone())),
+                migration_history: Vec::new(),
             })),
         };
         old.stage = None;
@@ -289,10 +436,9 @@ impl Journal<'_> {
             .checked_add(1)
             .filter(|r| *r <= i64::MAX as u64)
             .context("migration revision exhausted")?;
-        old.retained
-            .as_mut()
-            .context("retained state missing")?
-            .migration = Some(Box::new(link));
+        let old_retained = old.retained.as_mut().context("retained state missing")?;
+        old_retained.migration_history = history;
+        old_retained.migration = Some(Box::new(link));
         old.validate()?;
         new.validate()?;
         ensure!(

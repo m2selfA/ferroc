@@ -449,26 +449,68 @@ async fn process_lifecycle_observation_is_not_kill_timeout() {
 #[tokio::test]
 async fn process_pagination_does_not_drop_unread_lines() {
     let (_dir, r) = setup(true);
+    // Hold output until start_process has returned: its initial read must not
+    // accidentally consume an already-running producer's first page.
     #[cfg(windows)]
-    let command = "1..12 | ForEach-Object { Write-Output $_ }; Start-Sleep -Seconds 30";
+    let command = "$null=[Console]::ReadLine(); 1..12 | ForEach-Object { Write-Output $_ }; Start-Sleep -Seconds 30";
     #[cfg(not(windows))]
-    let command = "seq 1 12; sleep 30";
+    let command = "read ready; seq 1 12; sleep 30";
     let v = data(
         r.call("start_process", json!({"command":command,"timeout_ms":0}))
             .await,
     );
+    assert_eq!(v["output"], "");
     let pid = v["pid"].as_u64().unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    data(
+        r.call(
+            "interact_with_process",
+            json!({"pid":pid,"input":"release","timeout_ms":0,"offset":-12,"length":12}),
+        )
+        .await,
+    );
+    let expected = (1..=12).map(|n| n.to_string()).collect::<Vec<_>>();
+    // Negative offsets observe retained output without advancing its cursor.
+    // This readiness budget bounds fixture setup, not a process kill timeout.
+    let ready = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let page = data(
+                r.call(
+                    "read_process_output",
+                    json!({"pid":pid,"offset":-12,"length":12}),
+                )
+                .await,
+            );
+            assert_eq!(page["droppedBytes"], 0);
+            assert_eq!(page["running"], true);
+            if page["output"].as_str().unwrap().lines().collect::<Vec<_>>() == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if let Err(error) = ready {
+        r.shutdown().await;
+        panic!("pagination fixture output never became ready: {error}");
+    }
     let mut seen = Vec::new();
     for _ in 0..4 {
         let v = data(
             r.call("read_process_output", json!({"pid":pid,"length":3}))
                 .await,
         );
-        seen.extend(v["output"].as_str().unwrap().lines().map(str::to_owned));
+        assert_eq!(v["droppedBytes"], 0);
+        let page = v["output"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(page.len(), 3);
+        seen.extend(page);
     }
     r.shutdown().await;
-    assert_eq!(seen, (1..=12).map(|n| n.to_string()).collect::<Vec<_>>());
+    assert_eq!(seen, expected);
 }
 #[tokio::test]
 async fn concurrent_file_edits_have_one_winner() {

@@ -21,7 +21,7 @@ use std::{
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskPhase {
     Queued,
@@ -39,7 +39,7 @@ impl TaskPhase {
         )
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskFailure {
     WorkerFailed,
@@ -48,12 +48,23 @@ pub enum TaskFailure {
     LocalStop,
     TaskDeadline,
 }
+/// Where this query result was observed. Historical phase is descriptive,
+/// never evidence that a worker is still running in the current Runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskObservationScope {
+    CurrentRuntime,
+    SourceHistory,
+}
 /// No payload, paths, device token or worker error text is exposed. Unknown
 /// remote coverage is None, NOT zero; encoded bytes are not network bytes.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSnapshot {
     pub id: Uuid,
+    pub observation_scope: TaskObservationScope,
+    pub transfer_id: Uuid,
+    pub file_id: Uuid,
     pub phase: TaskPhase,
     pub planned_bytes: u64,
     pub encoded_bytes: Option<u64>,
@@ -64,6 +75,11 @@ pub struct TaskSnapshot {
     /// False for local interruption, failure AND receipt acceptance: this
     /// registry does not perform or attest remote cleanup.
     pub remote_cleanup_confirmed: bool,
+    /// Historical source-side record, including stable-key reads while a task
+    /// remains in memory. Its recorded phase is not current worker liveness;
+    /// it is not a live peer observation or proof of target settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_history: Option<super::source_task_journal::SourceTaskHistory>,
 }
 struct Entry {
     job_digest: [u8; 32],
@@ -186,6 +202,9 @@ impl TransferTasks {
             job_digest: expected.grant().job_digest,
             snapshot: Mutex::new(TaskSnapshot {
                 id,
+                observation_scope: TaskObservationScope::CurrentRuntime,
+                transfer_id: expected.job().transfer_id,
+                file_id: expected.job().file_id,
                 phase: TaskPhase::Queued,
                 planned_bytes: expected.job().bytes_total,
                 encoded_bytes: None,
@@ -194,6 +213,7 @@ impl TransferTasks {
                 peer_observation: None,
                 failure: None,
                 remote_cleanup_confirmed: false,
+                source_history: None,
             }),
             cancel: CancelToken::new(),
             done: AtomicBool::new(false),

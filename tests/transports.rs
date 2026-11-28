@@ -6,12 +6,18 @@ use ferroc::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
+fn test_binary() -> PathBuf {
+    std::env::var_os("FERROC_TEST_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_ferroc").into())
+}
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -318,7 +324,7 @@ async fn pairing_denial_does_not_write_credentials() {
 #[tokio::test]
 async fn actual_binary_stdio_roundtrip_is_clean_jsonrpc() {
     let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ferroc"))
+    let mut child = Command::new(test_binary())
         .current_dir(dir.path())
         .arg("stdio")
         .stdin(std::process::Stdio::piped())

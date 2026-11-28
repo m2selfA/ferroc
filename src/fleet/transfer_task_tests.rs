@@ -39,6 +39,37 @@ async fn terminal(tasks: &TransferTasks, id: Uuid) -> crate::fleet::transfer_tas
         .unwrap()
         .unwrap()
 }
+#[tokio::test]
+async fn task_snapshot_keeps_stable_job_ids_without_exposing_job_payload() {
+    let root = tempfile::tempdir().unwrap();
+    let tasks = TransferTasks::new(1).unwrap();
+    let grant = single(root.path());
+    let transfer_id = grant.job().transfer_id;
+    let file_id = grant.job().file_id;
+    let id = tasks
+        .launch(grant, Duration::from_secs(2), |_| {
+            std::future::pending::<Result<PeerCommitObservation>>()
+        })
+        .unwrap();
+    let snapshot = tasks.get(id).unwrap();
+    assert_eq!(snapshot.id, id);
+    assert_eq!(snapshot.transfer_id, transfer_id);
+    assert_eq!(snapshot.file_id, file_id);
+    let json = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(json["transferId"], serde_json::json!(transfer_id));
+    assert_eq!(json["fileId"], serde_json::json!(file_id));
+    assert_eq!(json["observationScope"], "currentRuntime");
+    assert_eq!(
+        snapshot.observation_scope,
+        crate::fleet::transfer_tasks::TaskObservationScope::CurrentRuntime
+    );
+    assert!(json.get("sourcePath").is_none());
+    assert!(json.get("destinationPath").is_none());
+    assert!(json.get("sourceDevice").is_none());
+    assert!(json.get("targetDevice").is_none());
+    tasks.request_cancel(id).unwrap();
+    assert_eq!(terminal(&tasks, id).await.phase, TaskPhase::Interrupted);
+}
 #[test]
 fn task_capacity_is_explicitly_bounded() {
     assert!(TransferTasks::new(0).is_err());

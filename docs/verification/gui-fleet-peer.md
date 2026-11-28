@@ -4,6 +4,10 @@ The Windows preview can use the existing fleet setup and DATA path on its own
 Runtime. It adds no relay service, protocol, grant authority or unprotected key
 storage. Default builds remain unchanged.
 
+## Human acceptance update (2026-11-28)
+
+#24 is closed for seven operator-driven idle lifecycle actions and a separate real TARGET review/confirmation followed by131073B same-host CLI→GUI transfer. GUI exit0, full source/target/SQL receipt equality, native target file identity/SHA and zero debt were verified. See [the report and boundaries](gui-manual-acceptance-20261128.md). Earlier component/native-input limits below remain scoped to their original rounds; this update does not add two-host manual, authenticated paused-RPC, in-flight drain or full release qualification.
+
 ## Use
 
 ```powershell
@@ -106,6 +110,16 @@ an enumerated Unicode format; native pause/restart remains unverified, despite
 the passing controller-level stop/restart tests. Fixture ACL failures are also
 retained: explicit DACL setup plus per-object checks were needed. Product ACL
 checks were not relaxed.
+
+A later controller-local probe of the isolated windows-release-v3 GUI candidate
+(SHA-256 `e2417bdff0bcc90c29d7991194c92a91c5589283337f61435576c9877251da8c`)
+used a separate home/root and no relay. Programmatic window input started the
+local HTTP listener, toggled HTTP pause, hid the window while the resident process
+and listener stayed alive, restored it through the single-instance path, and then
+exited with both process and listener gone. The receipt is local evidence at
+`artifacts/3dv0-main-development/gui-native-controller-v1/native-probe.json`.
+It does not prove a human tray-menu action, current tag binary, two-host GUI,
+durable restart/resume, QUIC/NAT or production qualification.
 
 Manual tray/mouse acceptance, two-host GUI acceptance, durable restart/resume,
 QUIC/NAT and production qualification remain open. Programmatic messages are not

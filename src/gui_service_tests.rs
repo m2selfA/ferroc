@@ -27,6 +27,8 @@ fn refuse(options: GuiOptions) -> String {
         relay: String::new(),
         http: None,
         fleet_runtime: std::sync::Weak::new(),
+        fleet_approval: None,
+        fleet_approval_notice: String::new(),
     }));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

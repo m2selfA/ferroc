@@ -253,6 +253,22 @@ impl OwnerFence {
             fence: Arc::clone(&self.domain),
         })
     }
+    /// Internal history observation: retain the same native fence but do not
+    /// create SQLite files or change journal mode, synchronous policy or schema.
+    pub(super) fn open_observation_connection(&self) -> Result<FencedConnection> {
+        self.domain.check_paths()?;
+        let connection = Connection::open_with_flags(
+            &self.domain.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(std::time::Duration::ZERO)?;
+        connection.execute_batch("PRAGMA query_only=ON;")?;
+        self.domain.check_connection(&connection)?;
+        Ok(FencedConnection {
+            connection,
+            fence: Arc::clone(&self.domain),
+        })
+    }
 }
 impl FenceDomain {
     pub(super) fn database_parent_id(&self) -> Result<String> {
