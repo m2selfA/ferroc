@@ -123,6 +123,27 @@ def cargo_artifacts(text, root, target_dir, target, test, release, features):
     return result
 
 
+def failure_diagnostics(folder, record):
+    """Bounded human diagnostics only; original files remain the verification source."""
+    limit = 64 * 1024
+    print(f"[verification failure] {folder}: exit={record['exitCode']} "
+          f"timedOut={record['timedOut']}", file=sys.stderr, flush=True)
+    for name in ['stdout.log', 'stderr.log']:
+        path = folder / name
+        try:
+            with path.open('rb') as stream:
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - limit))
+                raw = stream.read(limit)
+            print(f'[{name}] last {len(raw)} of {size} bytes; full original: {path}',
+                  file=sys.stderr)
+            # Prefix every line so child text cannot become a CI workflow command.
+            for line in raw.decode('utf-8', errors='replace').splitlines():
+                print(f'[{name}] {line}', file=sys.stderr)
+        except OSError as error:
+            print(f'[{name}] diagnostic unavailable: {type(error).__name__}', file=sys.stderr)
+    sys.stderr.flush()
+
 class Runner:
     def __init__(self, root, out, environment=None):
         self.root, self.out = root, out
@@ -191,6 +212,8 @@ class Runner:
                 if (folder / stream).exists():
                     record[stream + 'Sha256'] = sha256(folder / stream)
             save(folder / 'receipt.json', record)
+            if record['status'] != 'PASS':
+                failure_diagnostics(folder, record)
         require(record['status'] == 'PASS', label + ' failed; inspect ' + str(folder))
         return folder
 

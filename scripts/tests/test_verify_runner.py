@@ -1,4 +1,6 @@
 import importlib.util
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -115,6 +117,34 @@ class ExecutionTests(unittest.TestCase):
         receipt = v.load_json(self.root / 'out/bad/receipt.json')
         self.assertEqual((receipt['status'], receipt['exitCode']), ('FAIL', 7))
 
+    def test_failed_child_diagnostics_reach_outer_log_without_changing_raw_bytes(self):
+        capture = io.StringIO()
+        command = [sys.executable, '-c',
+                   'import sys; print("actual failing member"); '
+                   'print("::error::child text", file=sys.stderr); raise SystemExit(7)']
+        with contextlib.redirect_stderr(capture), self.assertRaises(v.VerificationError):
+            self.runner.command('failed-child', command, 10)
+        folder = self.root / 'out/failed-child'
+        self.assertIn('[stdout.log] actual failing member', capture.getvalue())
+        self.assertIn('[stderr.log] ::error::child text', capture.getvalue())
+        self.assertNotIn('\n::error::', capture.getvalue())
+        self.assertEqual(v.load_json(folder / 'receipt.json')['exitCode'], 7)
+        self.assertEqual((folder / 'stderr.log').read_text().strip(), '::error::child text')
+
+    def test_diagnostic_tail_is_bounded_and_missing_stream_cannot_mask_failure(self):
+        folder = self.root / 'tail'
+        folder.mkdir()
+        original = b'HEAD' + b'x' * (128 * 1024) + b'\nTAIL\n'
+        (folder / 'stdout.log').write_bytes(original)
+        capture = io.StringIO()
+        with contextlib.redirect_stderr(capture):
+            v.failure_diagnostics(folder, {'exitCode': 101, 'timedOut': False})
+        self.assertNotIn('HEAD', capture.getvalue())
+        self.assertIn('last 65536 of', capture.getvalue())
+        self.assertIn('[stdout.log] TAIL', capture.getvalue())
+        self.assertIn('diagnostic unavailable: FileNotFoundError', capture.getvalue())
+        self.assertEqual((folder / 'stdout.log').read_bytes(), original)
+
     def test_existing_round_is_never_overwritten(self):
         command = [sys.executable, '-c', 'pass']
         folder = self.runner.command('same', command, 10)
@@ -152,6 +182,17 @@ class WiringTests(unittest.TestCase):
             self.assertIn('scripts/verify.py --target ' + target, workflow)
         self.assertIn("Join-Path $PSScriptRoot 'verify.py'", wrapper)
         self.assertNotIn('cargo test', wrapper)
+
+    def test_ci_always_preserves_receipts_without_publishing_diagnostics(self):
+        workflow = (PATH.parents[1] / '.github/workflows/ci.yml').read_text()
+        for platform in ['windows', 'linux']:
+            block = workflow.split(f'      - name: Preserve {platform.title()} verification receipts\n', 1)[1].split('      - name:', 1)[0]
+            self.assertIn('if: ${{ always() }}', block)
+            self.assertIn('name: verification-' + platform, block)
+            self.assertIn('!artifacts/verify-ci-' + platform + '/target-all/**', block)
+            self.assertIn('!artifacts/verify-ci-' + platform + '/target-default/**', block)
+            self.assertIn('if-no-files-found: error', block)
+        self.assertIn('pattern: ferroc-*', workflow)
 
     def test_tag_only_and_existing_package_gates_remain(self):
         workflow = (PATH.parents[1] / '.github/workflows/ci.yml').read_text()
