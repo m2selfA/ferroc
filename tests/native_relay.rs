@@ -549,10 +549,24 @@ async fn native_oauth_pairing_mcp_admin_revocation() {
         .await;
         assert_ne!(v["result"]["isError"], true, "{name}: {v}");
     }
+    // Test-only delayed startup control: keep production observation budgets intact.
+    let startup_ms = std::env::var("FERROC_TEST_NATIVE_INTERACTION_STARTUP_MS")
+        .map(|value| {
+            value
+                .parse::<u32>()
+                .expect("startup delay must be an integer")
+        })
+        .unwrap_or(0);
+    assert!(startup_ms <= 5000, "bounded fixture startup delay");
     #[cfg(windows)]
-    let command = "$l=[Console]::ReadLine();[Console]::WriteLine($l);Start-Sleep -Seconds 30";
+    let command = format!(
+        "Start-Sleep -Milliseconds {startup_ms};[Console]::WriteLine('native-ready');$l=[Console]::ReadLine();[Console]::WriteLine($l);Start-Sleep -Seconds 30"
+    );
     #[cfg(not(windows))]
-    let command = "read line; printf '%s\\n' \"$line\"; sleep 30";
+    let command = format!(
+        "sleep {}; printf 'native-ready\\n'; read line; printf '%s\\n' \"$line\"; sleep 30",
+        f64::from(startup_ms) / 1000.0
+    );
     let process = unpack(
         &rpc(
             &c,
@@ -565,6 +579,47 @@ async fn native_oauth_pairing_mcp_admin_revocation() {
         .await,
     );
     let pid = &process["pid"];
+    // start_process(timeout_ms=0) does not promise that the shell is ready.
+    // Negative offsets observe without consuming the process output cursor.
+    let readiness = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = unpack(
+                &rpc(
+                    &c,
+                    &base,
+                    token,
+                    24,
+                    "tools/call",
+                    json!({"name":"read_process_output","arguments":{"pid":pid,"timeout_ms":0,"offset":-10,"length":10}}),
+                )
+                .await,
+            );
+            assert_eq!(current["running"], true, "shell exited before readiness: {current}");
+            assert_eq!(current["droppedBytes"], 0, "readiness output was discarded");
+            if current["output"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|line| line == "native-ready")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if let Err(error) = readiness {
+        let _ = rpc(
+            &c,
+            &base,
+            token,
+            24,
+            "tools/call",
+            json!({"name":"force_terminate","arguments":{"pid":pid}}),
+        )
+        .await;
+        panic!("native shell never became ready: {error}");
+    }
     let interaction=unpack(&rpc(&c,&base,token,24,"tools/call",json!({"name":"interact_with_process","arguments":{"pid":pid,"input":"native-interaction","timeout_ms":1500}})).await);
     assert!(
         interaction["output"]
