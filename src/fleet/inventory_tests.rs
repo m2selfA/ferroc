@@ -476,21 +476,28 @@ fn inventory_process_child() {
     let job = spec(path.parent().unwrap(), 5, 3);
     let key = JobKey::from_job(&job);
     let (_, row) = db.journal().unwrap().admit(job.clone(), 200).unwrap();
-    let b = StageBudget::new(3, 1).unwrap();
-    let p = Policy::new(vec![path.parent().unwrap().into()], false).unwrap();
-    let mut file = StageFile::prepare(p, &job.destination_path, 3, &b, Arc::default()).unwrap();
-    file.write_chunk(0, b"abc").unwrap();
+    // This crash fixture tests legacy journal inventory, not StageFile creation.
+    // Use an explicitly private file so elevated Windows does not assign the
+    // Administrators group as owner of a generic tempfile.
+    let stage_path = path.with_file_name(".ferroc-fleet-inventory-child");
+    let mut file = new_private(&stage_path).unwrap();
+    file.write_all(b"abc").unwrap();
+    file.sync_all().unwrap();
     if mode == "attached" {
         db.journal()
             .unwrap()
             .attach_stage(
                 &key,
                 row.revision(),
-                StageReference::observed_local(file.stage_path().into(), 3).unwrap(),
+                StageReference::observed_local(stage_path, 3).unwrap(),
             )
             .unwrap();
     }
-    let _file = file.verify_with(job.sha256, || Ok(())).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(<[u8; 32]>::from(Sha256::digest(&bytes)), job.sha256);
+    let _file = file;
     fs::write(
         std::env::var_os("FERROC_INVENTORY_READY").unwrap(),
         f.owner().to_string(),

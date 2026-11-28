@@ -139,6 +139,11 @@ fn replacement_at_original_path_rejected_then_original_database_restored() {
         original: path.clone(),
         parked: parked.clone(),
     };
+    // VACUUM INTO accepts an existing empty file. On elevated Windows the
+    // default owner of SQLite-created files can be Administrators, so create
+    // this fixture with the same explicit user owner required by admission.
+    #[cfg(windows)]
+    drop(new_private(&path).unwrap());
     let c = rusqlite::Connection::open(&parked).unwrap();
     c.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
         .unwrap();
@@ -501,6 +506,8 @@ fn copied_database_rejects_proof_before_any_metadata_recovery() {
         .unwrap();
     let s = reserve(&h, &path);
     let copy = path.with_file_name("copy.db");
+    #[cfg(windows)]
+    drop(new_private(&copy).unwrap());
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
         .unwrap();

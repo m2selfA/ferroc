@@ -194,8 +194,12 @@ pub async fn execute_file(
     receiver: HostReceiver<'_, '_>,
     target: FleetLink,
 ) -> Result<Receipt> {
-    let (source_outcome, target_outcome) =
-        tokio::join!(run_source(window, source), run_target(receiver, target));
+    // Keep each pump's state out of the joining future. The executor is itself
+    // nested in the cancellable driver; embedding both complete pump futures
+    // can overflow the default Windows debug test-thread stack during polling.
+    let source_pump = Box::pin(run_source(window, source));
+    let target_pump = Box::pin(run_target(receiver, target));
+    let (source_outcome, target_outcome) = tokio::join!(source_pump, target_pump);
     let observation = source_outcome?;
     let receipt = target_outcome?;
     ensure!(
