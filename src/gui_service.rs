@@ -418,6 +418,9 @@ async fn start(options: GuiOptions, state: Arc<Mutex<State>>) -> Result<Running>
                     } => format!("等待批准 · 代码 {user_code} · {verification_uri}"),
                     AgentEvent::Connecting => "连接中…".into(),
                     AgentEvent::Connected => "在线".into(),
+                    AgentEvent::DirectoryTargetPrepared { .. }
+                    | AgentEvent::DirectoryTargetMtimeObserved { .. }
+                    | AgentEvent::DirectoryTargetDrained => return,
                     AgentEvent::Reconnecting { delay_seconds } => {
                         format!("已断开 · {delay_seconds}秒后重连")
                     }

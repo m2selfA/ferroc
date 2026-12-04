@@ -4,7 +4,7 @@
 //! operational issuance or two-host orchestration. The candidate driver owns
 //! sequential scheduling only; callers still construct all authorized owners.
 use super::control::Receipt;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::{
     host::receiver::HostReceiver,
     relay_io::{FleetLink, run_source},
@@ -12,16 +12,16 @@ use super::{
     sync_plan::SyncPlan,
     sync_run::{RunLedger, RunStatus},
 };
-// The Target publish/settle sink is Windows-only today, so the functions that
-// drive it are gated rather than the whole module: CancelToken and ExecOutcome
-// are platform-neutral and are used by the manifest scanner and preflight.
-#[cfg(windows)]
+// Target publication is supported on Windows and Linux. Keep IO executors
+// platform-gated; CancelToken and ExecOutcome are also used by pure planning
+// and read-only observation on builds without a native publication backend.
+#[cfg(any(windows, target_os = "linux"))]
 use super::relay_io::run_target;
 #[cfg(all(test, windows))]
 #[path = "sync_exec_tests.rs"]
 mod tests;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use anyhow::{Result, ensure};
 use std::sync::{
     Arc,
@@ -76,7 +76,7 @@ pub enum ExecOutcome {
 /// ```compile_fail
 /// fn no_receipt_kind(o:ferroc::fleet::sync_exec::ExecOutcome){let _:ferroc::fleet::control::Receipt=o;}
 /// ```
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub async fn execute_file_cancellable(
     window: SourceWindow<'_>,
     source: FleetLink,
@@ -97,7 +97,7 @@ pub async fn execute_file_cancellable(
 }
 /// Everything one planned file needs, built by the caller (links, admission and
 /// records all stay caller-owned). `run_plan` never constructs them itself.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub struct PreparedFile<'a> {
     pub window: SourceWindow<'a>,
     pub source: FleetLink,
@@ -113,7 +113,7 @@ pub struct PreparedFile<'a> {
 /// ```compile_fail
 /// fn no_skip(plan:&ferroc::fleet::sync_plan::SyncPlan,l:&mut ferroc::fleet::sync_run::RunLedger){let _=ferroc::fleet::sync_exec::run_plan(plan,l,3);}
 /// ```
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub async fn run_plan<'a, F, Fut>(
     plan: &SyncPlan,
     ledger: &mut RunLedger,
@@ -187,7 +187,7 @@ where
     }
     Ok(ledger.status())
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub async fn execute_file(
     window: SourceWindow<'_>,
     source: FleetLink,

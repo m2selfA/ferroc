@@ -23,6 +23,14 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
+#[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+#[path = "directory_source_session.rs"]
+mod directory_source_session;
+#[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+#[path = "directory_target_session.rs"]
+mod directory_target_session;
+#[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+pub use directory_source_session::run_with_directory_source_until;
 #[cfg(feature = "fleet-core")]
 #[path = "history_retry.rs"]
 mod history_retry;
@@ -30,6 +38,13 @@ mod history_retry;
 pub use history_retry::{
     HistoryRetryApproval, run_history_v2_with_retry, run_history_v2_with_retry_until,
 };
+
+#[cfg(feature = "fleet-quic")]
+#[path = "stock_candidate_session.rs"]
+mod stock_candidate_session;
+#[cfg(feature = "fleet-quic")]
+#[path = "stock_fallback_session.rs"]
+mod stock_fallback_session;
 
 #[allow(dead_code)]
 #[derive(Debug)]
@@ -297,6 +312,16 @@ pub enum AgentEvent {
     },
     Connecting,
     Connected,
+    /// Target-local observations, not a file receipt or a peer report.
+    DirectoryTargetPrepared {
+        created: usize,
+    },
+    /// Local directory times read back; no file receipt or remote proof.
+    DirectoryTargetMtimeObserved {
+        directories: usize,
+    },
+    /// Local target workers closed after all members settled; not final ACK delivery.
+    DirectoryTargetDrained,
     Reconnecting {
         delay_seconds: u64,
     },
@@ -479,17 +504,63 @@ async fn next_local_activation(_rx: &mut Option<tokio::sync::mpsc::Receiver<()>>
 }
 /// One value headed for the socket, optionally with a setup write receipt.
 struct Pending(Value, Option<tokio::sync::oneshot::Sender<()>>);
+
+#[cfg(feature = "fleet-quic")]
+fn present_candidate_round(
+    id: uuid::Uuid,
+    mut owner: crate::fleet::setup_lease::SetupLease,
+    tx: &mpsc::Sender<Pending>,
+    leases: &mut Vec<(uuid::Uuid, crate::fleet::setup_lease::SetupLease)>,
+) -> Result<()> {
+    let frame = owner.request_data_route(id)?;
+    tx.try_send(Pending(frame, None))
+        .map_err(|_| anyhow::anyhow!("DATA presentation queue unavailable"))?;
+    leases.push((id, owner));
+    eprintln!("fleet setup round {id}: candidates verified; DATA route requested");
+    Ok(())
+}
 struct SetupCompletion {
     prepared: bool,
     #[cfg(feature = "fleet-core")]
     proof: Option<crate::fleet::setup::PreparedSetup>,
 }
-async fn session(
+enum SessionMode {
+    Ordinary,
+    #[cfg(feature = "fleet-core")]
+    HistoryRetry,
+    #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+    DirectoryTarget(Box<crate::fleet::directory_catalog::ConfirmedDirectoryTarget>),
+    #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+    DirectorySource,
+}
+fn session<'a>(
+    runtime: Arc<Runtime>,
+    creds: &'a Credentials,
+    setup: SetupArg<'a>,
+    #[cfg(feature = "fleet-core")] history: Option<HistorySession>,
+    mode: SessionMode,
+    observe: &'a (dyn Fn(AgentEvent) + Send + Sync),
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Pin<Box<impl Future<Output = Result<bool>> + Send + 'a>> {
+    // Keep the large session state out of nested agent futures.
+    Box::pin(session_inner(
+        runtime,
+        creds,
+        setup,
+        #[cfg(feature = "fleet-core")]
+        history,
+        mode,
+        observe,
+        stop,
+    ))
+}
+
+async fn session_inner(
     runtime: Arc<Runtime>,
     creds: &Credentials,
     setup: SetupArg<'_>,
     #[cfg(feature = "fleet-core")] history: Option<HistorySession>,
-    retry_history: bool,
+    mode: SessionMode,
     observe: &(dyn Fn(AgentEvent) + Send + Sync),
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<bool> {
@@ -500,6 +571,47 @@ async fn session(
     if let Some(provision) = setup {
         provision.validate_route_origin(&creds.relay_url)?;
     }
+    #[cfg(feature = "fleet-quic")]
+    let mut stock_candidate = setup
+        .and_then(|p| p.candidate_exchange())
+        .map(|config| {
+            ensure!(
+                history.is_none() && runtime.fleet_mcp()?.is_none(),
+                "candidate exchange requires a dedicated stock session"
+            );
+            stock_candidate_session::StockCandidateSession::new(config, &runtime.policy.network)
+        })
+        .transpose()?;
+    #[cfg(feature = "fleet-quic")]
+    let mut candidate_deadline: Option<Instant> = None;
+    #[cfg(feature = "fleet-quic")]
+    let direct_round = setup
+        .and_then(|p| p.candidate_exchange())
+        .and_then(|c| c.direct.as_ref().map(|_| c.round));
+    #[cfg(feature = "fleet-quic")]
+    let mut candidate_ready = None;
+    #[cfg(feature = "fleet-quic")]
+    let mut stock_fallback = None;
+    let retry_history = match &mode {
+        #[cfg(feature = "fleet-core")]
+        SessionMode::HistoryRetry => true,
+        _ => false,
+    };
+    #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+    let directory_only = matches!(
+        &mode,
+        SessionMode::DirectorySource | SessionMode::DirectoryTarget(_)
+    );
+    #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+    let mut directory_target = match mode {
+        SessionMode::DirectoryTarget(target) => Some(
+            directory_target_session::DirectoryTargetSession::new(*target),
+        ),
+        _ => None,
+    };
+
+    #[cfg(not(all(feature = "fleet-core", any(windows, target_os = "linux"))))]
+    let directory_only = false;
     let url = websocket_url(&creds.relay_url)?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
@@ -516,7 +628,11 @@ async fn session(
     #[cfg(feature = "fleet-core")]
     let (mut setup_backend, mut setup_outbox, mut setup_rounds) = match setup {
         Some(provision) => {
-            let rounds = provision.rounds()?;
+            let rounds = if directory_only {
+                Vec::new()
+            } else {
+                provision.rounds()?
+            };
             let (backend, outbox) = runtime.open_fleet_setup(&creds.device_id, 4)?;
             (Some(backend), Some(outbox), rounds)
         }
@@ -670,31 +786,111 @@ async fn session(
     let mut deadline = Instant::now() + Duration::from_secs(if history_enabled { 45 } else { 15 });
     let outcome: Result<bool> = async {
     #[cfg(feature = "fleet-core")]
-    let catalog=if retry_history { Vec::new() } else { runtime.tools_for()? };
+    let catalog=if retry_history || directory_only { Vec::new() } else { runtime.tools_for()? };
     #[cfg(not(feature = "fleet-core"))]
     let catalog=tools();
     let greeting=hello_with_tools_and_history(creds,flag,history_protocol_version,catalog);
     #[cfg(feature = "fleet-core")]
     let greeting=if setup.is_some_and(|p|p.data_routes_requested()){let mut v=greeting;v["fleetDataProtocol"]=json!(1);v}else{greeting};
+    #[cfg(feature = "fleet-quic")]
+    let greeting=if stock_candidate.is_some(){let mut v=greeting;v["fleetCandidateProtocol"]=json!(1);v}else{greeting};
     timeout(Duration::from_secs(5), ws.send(Message::Text(greeting.to_string().into()))).await??;
     loop {
+        #[cfg(feature = "fleet-quic")]
+        if let Some((id, ready)) = candidate_ready.take() {
+            match ready {
+                stock_candidate_session::CandidateReady::Relay(owner) => {
+                    present_candidate_round(id, *owner, &tx, &mut setup_leases)?;
+                }
+                stock_candidate_session::CandidateReady::Preferred(candidate) => {
+                    ensure!(direct_round == Some(id) && stock_fallback.is_none(), "unexpected preferred candidate round");
+                    let config = setup.and_then(|p| p.candidate_exchange()).context("preferred candidate config missing")?;
+                    stock_fallback = Some(stock_fallback_session::StockFallback::new(id, &config.peer, *candidate));
+                }
+                stock_candidate_session::CandidateReady::Direct(direct) => {
+                    ensure!(direct_round == Some(id), "unexpected stock direct round");
+                    let plan = setup.and_then(|p| p.transfer()).context("direct transfer plan missing")?;
+                    let plan = crate::fleet::transport_driver::TransferPlanSnapshot::from_plan(plan, direct.role());
+                    let runtime = Arc::clone(&runtime);
+                    let stop = stop.clone();
+                    transfer_tasks.spawn(async move {
+                        let result = Box::pin(async move {
+                            let (owner, link) = direct.connect().await.context("stock direct QUIC admission failed")?;
+                            crate::fleet::transport_driver::run_direct_transfer(runtime, owner, link, plan, stop).await
+                        }).await;
+                        (id, result)
+                    });
+                }
+            }
+        }
+        #[cfg(feature = "fleet-quic")]
+        let control_deadline = candidate_deadline.or_else(|| {
+            stock_fallback.as_ref().and_then(stock_fallback_session::StockFallback::deadline)
+        });
         tokio::select! {
+            _probe = async {
+                #[cfg(feature = "fleet-quic")]
+                { stock_fallback_session::StockFallback::next_probe(&mut stock_fallback).await }
+                #[cfg(not(feature = "fleet-quic"))]
+                { std::future::pending::<()>().await }
+            } => {
+                #[cfg(feature = "fleet-quic")]
+                {
+                    let fallback = stock_fallback.as_mut().context("preferred control missing")?;
+                    let id = fallback.round();
+                    match fallback.finish_probe(_probe.context("stock preferred QUIC probe failed")?)? {
+                        stock_fallback_session::ProbeStep::Direct(owner) => {
+                            let plan = setup.and_then(|p| p.transfer()).context("preferred direct transfer plan missing")?;
+                            let plan = crate::fleet::transport_driver::TransferPlanSnapshot::from_plan(plan, owner.role());
+                            let runtime = runtime.clone();
+                            let stop = stop.clone();
+                            eprintln!("fleet setup round {id}: preferred QUIC carrier selected locally");
+                            transfer_tasks.spawn(async move {
+                                let result = Box::pin(crate::fleet::transport_driver::run_preferred_direct_transfer(runtime, *owner, plan, stop)).await;
+                                (id, result)
+                            });
+                        }
+                        stock_fallback_session::ProbeStep::Write(frame) => {
+                            tokio::select! {
+                                biased;
+                                _ = stop.changed() => return Ok(true),
+                                result = fallback.write(&mut ws, Some(frame)) => result?,
+                            }
+                        }
+                    }
+                }
+            },
             Some(_command)=next_local_activation(&mut local_commands), if welcomed=>{
                 #[cfg(feature = "fleet-core")]
                 {
                     let command = _command;
                     let id = command.round.id;
                     let activated = (|| -> Result<crate::fleet::local_rounds::LocalRoundActivation> {
+                        #[cfg(feature = "fleet-quic")]
+                        ensure!(stock_candidate.is_none(), "candidate exchange requires the configured static round");
+                        #[cfg(any(windows, target_os = "linux"))]
+                        if let Some(target) = directory_target.as_ref() {
+                            target.expect_activation(id)?;
+                            ensure!(command.round.directory.is_some() && command.round.role == crate::fleet::setup_config::RoleFile::Target, "directory target activation missing original owner");
+                        }
                         let local = command.approval(&runtime)?;
                         match command.round.role {
                             crate::fleet::setup_config::RoleFile::Source => {
                                 ensure!(mcp_starts.is_some() && mcp.as_ref().is_some_and(|m|setup.is_some_and(|p|Arc::ptr_eq(&m.rounds,&p.local_round_registry()))), "native source has no matching active MCP receiver");
-                                mcp.as_ref().context("native MCP missing")?.check_native_source_admission(&command.round.proposal)?;
+                                #[cfg(any(windows,target_os="linux"))]
+                                let directory_scope=command.round.directory.as_ref().and_then(|d|d.task_scope());
+                                #[cfg(not(any(windows,target_os="linux")))]
+                                let directory_scope=None;
+                                mcp.as_ref().context("native MCP missing")?.check_native_source_admission(&command.round.proposal,directory_scope)?;
                                 Ok(crate::fleet::local_rounds::LocalRoundActivation::SourceSelectable)
                             },
                             crate::fleet::setup_config::RoleFile::Target => {
                                 let backend = setup_backend.as_ref().context("no current setup backend")?;
-                                let waiter = backend.arm_target(id, local)?;
+                                #[cfg(any(windows,target_os="linux"))]
+                                let member=command.round.directory.as_ref().map(|b|b.member());
+                                #[cfg(not(any(windows,target_os="linux")))]
+                                let member=None;
+                                let waiter = if let Some(member)=member{backend.start_directory(id,local,crate::fleet::protocol::Direction::TargetToSource,member)?}else{backend.arm_target(id,local)?};
                                 setup_waiters.spawn(async move {
                                     let proof = waiter.await.ok().and_then(Result::ok);
                                     (id,SetupCompletion{prepared:proof.is_some(),proof})
@@ -705,7 +901,13 @@ async fn session(
                     })();
                     // This acknowledgement only describes local activation, never
                     // an optimistic socket write, PreparedSetup or file lease.
-                    if command.finish(&runtime, activated) {
+                    let accepted = command.finish(&runtime, activated);
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if let Some(target) = directory_target.as_mut() {
+                        ensure!(accepted, "directory local target activation rejected");
+                        target.armed(id, setup_backend.as_ref().context("no directory setup backend")?)?;
+                    }
+                    if accepted {
                         eprintln!("fleet setup round {id}: native approval activated locally");
                     }
                 }
@@ -723,14 +925,18 @@ async fn session(
                     let approval = setup.and_then(|p| {
                         let rounds = p.local_round_registry();
                         let round = rounds.source(start.round).ok()?;
-                        rounds.local(&round).ok()
+                        Some((rounds.local(&round).ok()?,round))
                     });
-                    let Some(approval)=approval else {
+                    let Some((approval,round))=approval else {
                         if let Some(service)=mcp.as_ref(){service.abandon(start.round);}
                         continue;
                     };
                     let Some(backend)=setup_backend.as_ref() else {continue;};
-                    let waiter=backend.start_source(start.round,approval)?;
+                    #[cfg(any(windows,target_os="linux"))]
+                    let member=round.directory.as_ref().map(|b|b.member());
+                    #[cfg(not(any(windows,target_os="linux")))]
+                    let member=None;
+                    let waiter=if let Some(member)=member{backend.start_directory(start.round,approval,crate::fleet::protocol::Direction::SourceToTarget,member)?}else{backend.start_source(start.round,approval)?};
                     mcp_tasks.insert(start.round,start.task);
                     setup_waiters.spawn(async move {
                         let proof=waiter.await.ok().and_then(Result::ok);
@@ -743,14 +949,34 @@ async fn session(
             },
             result=transfer_tasks.join_next(), if !transfer_tasks.is_empty()=>{
                 let (id,result)=result.context("transfer task missing")?.context("transfer task failed")?;
+                #[cfg(feature = "fleet-quic")]
+                if direct_round == Some(id) {
+                    result?;
+                    return Ok(true);
+                }
+                #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+                if let Some(target) = directory_target.as_mut()
+                    && target.drained(id, &result)?
+                {
+                    if let Some(directories) = target.finish_directory_mtime(|| {
+                        ensure!(!*stop.borrow(), "directory target stopped before mtime completion");
+                        Ok(())
+                    })? {
+                        observe(AgentEvent::DirectoryTargetMtimeObserved { directories });
+                    }
+                    observe(AgentEvent::DirectoryTargetDrained);
+                }
                 // Re-arm the idle window only once no transfer is running, so an
                 // already-expired deadline cannot fire the moment a task drains.
                 if transfer_tasks.is_empty(){deadline=Instant::now()+Duration::from_secs(45);}
                 #[cfg(feature = "fleet-core")]
                 match result {
                     Ok(crate::fleet::transport_driver::TransferOutcome::SourceObserved(observed))=>eprintln!("fleet setup round {id}: source observed peer completion bytes={}",observed.receipt().size),
+                    Ok(crate::fleet::transport_driver::TransferOutcome::SourceStoppedRetained(observed))=>eprintln!("fleet setup round {id}: peer reported stopped bytes={}; cleanup retained",observed.bytes_received()),
                     #[cfg(any(windows, target_os = "linux"))]
                     Ok(crate::fleet::transport_driver::TransferOutcome::TargetSettled(receipt))=>eprintln!("fleet setup round {id}: target settled locally bytes={}",receipt.size),
+                    #[cfg(any(windows, target_os = "linux"))]
+                    Ok(crate::fleet::transport_driver::TransferOutcome::TargetStoppedRetained{bytes_received})=>eprintln!("fleet setup round {id}: target stopped locally bytes={bytes_received}; cleanup retained"),
                     Err(error)=>eprintln!("fleet setup round {id}: transfer failed locally; effects may exist: {error:#}"),
                 }
                 #[cfg(not(feature = "fleet-core"))]
@@ -790,6 +1016,9 @@ async fn session(
                 let (id, completed) = result.context("setup observer missing")?.context("setup observer failed")?;
                 if completed.prepared { eprintln!("fleet setup round {id}: prepared locally"); }
                 else { eprintln!("fleet setup round {id}: failed locally"); }
+                ensure!(!directory_only || completed.prepared, "directory target setup failed locally");
+                #[cfg(feature = "fleet-quic")]
+                ensure!(stock_candidate.is_none() || completed.proof.is_some(), "candidate setup failed locally");
                 #[cfg(feature = "fleet-core")]
                 if completed.proof.is_none() {
                     mcp_tasks.remove(&id);
@@ -815,6 +1044,23 @@ async fn session(
                     match provision.authenticate_prepared(&runtime, id, proof) {
                         Ok(mut owner) => {
                             eprintln!("fleet setup round {id}: leased locally");
+                            #[cfg(feature = "fleet-quic")]
+                            if let Some(candidate) = stock_candidate.as_mut() {
+                                let frame = tokio::select! {
+                                    biased;
+                                    _ = stop.changed() => return Ok(true),
+                                    result = candidate.begin(id, owner) => result?,
+                                };
+                                let until = candidate_deadline.context("candidate deadline missing")?;
+                                tokio::time::timeout_at(until, ws.send(Message::Text(frame.to_string().into())))
+                                    .await.context("candidate write deadline expired")??;
+                                candidate.report_written()?;
+                                if let Some(ready) = candidate.finish_if_ready()? {
+                                    candidate_ready = Some((id, ready));
+                                    candidate_deadline = None;
+                                }
+                                continue;
+                            }
                             if provision.data_routes_requested(){
                                 let frame=owner.request_data_route(id)?;
                                 tx.try_send(Pending(frame,None)).map_err(|_|anyhow::anyhow!("DATA presentation queue unavailable"))?;
@@ -849,6 +1095,14 @@ async fn session(
             // completion line is written) turns a completed job into a spurious
             // failure. DATA itself stays bounded by its own link/lease budget.
             _=tokio::time::sleep_until(deadline),if transfer_tasks.is_empty()=>bail!("relay heartbeat/welcome timeout"),
+            _=async {
+                #[cfg(feature = "fleet-quic")]
+                if let Some(until) = control_deadline {
+                    tokio::time::sleep_until(until).await;
+                    return;
+                }
+                std::future::pending::<()>().await;
+            }=>bail!("candidate or fallback control deadline expired"),
             result=calls.join_next(),if !calls.is_empty()=>{result.context("call task missing")??;},
             Some(pending)=rx.recv(), if welcomed || !history_enabled=>{
                 let Pending(value, ack)=pending;
@@ -871,8 +1125,35 @@ async fn session(
                                 ensure!(value["fleetSetupProtocol"] == 1, "relay did not negotiate setup control");
                                 #[cfg(feature = "fleet-core")]
                                 if setup.is_some_and(|p|p.data_routes_requested()){ensure!(value["fleetDataProtocol"]==1,"relay did not negotiate DATA routes");}
+                                #[cfg(feature = "fleet-quic")]
+                                if let Some(candidate) = stock_candidate.as_mut() {
+                                    ensure!(value["fleetCandidateProtocol"] == 1, "relay did not negotiate candidate forwarding");
+                                    ensure!(!welcomed, "duplicate candidate welcome");
+                                    candidate_deadline = Some(candidate.arm(&runtime.policy.network)?);
+                                }
                             } else {
                                 ensure!(welcomed || value["type"] == "error", "setup frame before welcome");
+                                #[cfg(feature = "fleet-quic")]
+                                if value["type"] == "fleetSetup" && matches!(value["stage"].as_str(), Some("retirement" | "acceptance")) {
+                                    let fallback = stock_fallback.as_mut().context("unexpected stock fallback message")?;
+                                    let frame = fallback.receive(&t)?;
+                                    tokio::select! {
+                                        biased;
+                                        _ = stop.changed() => return Ok(true),
+                                        result = fallback.write(&mut ws, frame) => result?,
+                                    }
+                                    continue;
+                                }
+                                #[cfg(feature = "fleet-quic")]
+                                if value["type"] == "fleetSetup" && value["stage"] == "candidate" {
+                                    let candidate = stock_candidate.as_mut().context("unexpected candidate message")?;
+                                    candidate.receive(&t)?;
+                                    if let Some(ready) = candidate.finish_if_ready()? {
+                                        candidate_ready = Some((candidate.round(), ready));
+                                        candidate_deadline = None;
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         #[cfg(feature = "fleet-core")]
@@ -894,6 +1175,22 @@ async fn session(
                         }
                         #[cfg(feature = "fleet-core")]
                         if serde_json::from_str::<Value>(&t)?["type"]=="fleetRoute" {
+                            #[cfg(feature = "fleet-quic")]
+                            if let Some(fallback) = stock_fallback.as_mut() {
+                                let id = fallback.round();
+                                let owner = fallback.ticket(t.as_bytes())?;
+                                let plan = setup.and_then(|p| p.transfer()).context("fallback transfer plan missing")?;
+                                let plan = crate::fleet::transport_driver::TransferPlanSnapshot::from_plan(plan, owner.role());
+                                let runtime = runtime.clone();
+                                let token = creds.device_token.clone();
+                                let stop = stop.clone();
+                                eprintln!("fleet setup round {id}: preferred relay ticket verified locally");
+                                transfer_tasks.spawn(async move {
+                                    let result = Box::pin(crate::fleet::transport_driver::run_stock_fallback_transfer(runtime, owner, token, plan, stop)).await;
+                                    (id, result)
+                                });
+                                continue;
+                            }
                             #[derive(serde::Deserialize)]
                             #[serde(rename_all="camelCase",deny_unknown_fields)]
                             struct Ticket {#[serde(rename="type")]kind:String,id:uuid::Uuid,grant_digest:[u8;32],ticket:String,resume:Option<crate::fleet::resume_route::ResumeRouteProofs>}
@@ -918,7 +1215,7 @@ async fn session(
                                     if delivered {
                                         let observer=Arc::clone(service);
                                         transfer_tasks.spawn(async move {
-                                            let result=observer.wait_current_completion(task).await.map(|observed|crate::fleet::transport_driver::TransferOutcome::SourceObserved(Box::new(observed)));
+                                            let result=observer.wait_current_outcome(task).await;
                                             (ticket.id,result)
                                         });
                                     } else {service.abandon(ticket.id);}
@@ -949,7 +1246,7 @@ async fn session(
                                 if delivered {
                                     let observer=Arc::clone(service);
                                     transfer_tasks.spawn(async move {
-                                        let result=observer.wait_current_completion(task).await.map(|observed|crate::fleet::transport_driver::TransferOutcome::SourceObserved(Box::new(observed)));
+                                        let result=observer.wait_current_outcome(task).await;
                                         (ticket.id,result)
                                     });
                                 } else {service.abandon(ticket.id);}
@@ -959,6 +1256,8 @@ async fn session(
                                 ensure!(!(plan.mcp() && owner.role()==crate::fleet::protocol::Direction::SourceToTarget),"MCP source task missing");
                                 let role=owner.role();
                                 let snapshot=crate::fleet::transport_driver::TransferPlanSnapshot::from_plan(plan,role);
+                                #[cfg(any(windows, target_os = "linux"))]
+                                let snapshot=snapshot.with_directory_scope(directory_target.as_ref().and_then(|target| target.stock_scope()));
                                 let idx=setup_leases.iter().position(|(id,_)|*id==ticket.id).context("DATA round vanished")?;
                                 let (_,owner)=setup_leases.remove(idx);
                                 let rt=runtime.clone();let token=creds.device_token.clone();let stop=stop.clone();
@@ -970,6 +1269,11 @@ async fn session(
                             }
                             continue;
                         }
+                        #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+                        if let Some(target) = directory_target.as_mut()
+                            && serde_json::from_str::<Value>(&t)?["type"] == "fleetSetup"
+                            && target.offer_if_present(&runtime, setup.context("no directory target provision")?, &t)?
+                        { continue; }
                         #[cfg(feature = "fleet-core")]
                         if let Some(backend)=setup_backend.as_ref()
                             && backend.receive_if_setup(&t)? {continue;}
@@ -1017,6 +1321,7 @@ async fn session(
                     RelayMessage::Error {code,message,fatal}=>{eprintln!("relay error {code}: {message}");if fatal{return Ok(false);}},
                     RelayMessage::Call {id,tool,args,timeout_ms}=>{
                         ensure!(!retry_history, "history retry session does not accept tool calls");
+                        ensure!(!directory_only, "directory target session does not accept tool calls");
                         ensure!(welcomed,"call before welcome");ensure!(id.len()<=128 && !id.is_empty(),"invalid call id");
                         ensure!(seen.len()<10000 && seen.insert(id.clone()),"duplicate call id or connection call limit reached");
                         if calls.len()>=4 || timeout_ms.is_some_and(|t|t==0 || t>120_000) {
@@ -1035,6 +1340,11 @@ async fn session(
         }
     }
     }.await;
+    #[cfg(feature = "fleet-quic")]
+    {
+        drop(stock_candidate);
+        drop(stock_fallback);
+    }
     #[cfg(feature = "fleet-core")]
     if let Some(scope) = local_round_session.as_mut() {
         scope.close();
@@ -1154,6 +1464,61 @@ pub async fn run_observed_until(
     )
     .await
 }
+/// Consume one locally confirmed target on one outbound setup/DATA connection.
+/// No static rounds, remote tools, or automatic reconnect on this path.
+#[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+pub async fn run_with_directory_target_until(
+    runtime: Arc<Runtime>,
+    creds: &Credentials,
+    provision: &crate::fleet::setup_config::SetupProvision,
+    mut target: crate::fleet::directory_catalog::ConfirmedDirectoryTarget,
+    observe: &(dyn Fn(AgentEvent) + Send + Sync),
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    target.validate_session(&runtime, provision, &creds.device_id)?;
+    ensure!(
+        runtime.fleet_mcp()?.is_none(),
+        "directory target cannot reuse a source MCP attachment"
+    );
+    if *stop.borrow() {
+        return Ok(());
+    }
+    provision.validate_route_origin(&creds.relay_url)?;
+    target.bind_stock_partition(&runtime, provision)?;
+    let created = target.prepare_directories(&crate::fleet::sync_exec::CancelToken::new())?;
+    if created > 0 {
+        observe(AgentEvent::DirectoryTargetPrepared { created });
+    }
+    if target.all_members_selected() {
+        if let Some(directories) = target.finish_directory_mtime(|| {
+            ensure!(
+                !*stop.borrow(),
+                "directory target stopped before mtime completion"
+            );
+            Ok(())
+        })? {
+            observe(AgentEvent::DirectoryTargetMtimeObserved { directories });
+        }
+        observe(AgentEvent::DirectoryTargetDrained);
+        return Ok(());
+    }
+    observe(AgentEvent::Connecting);
+    ensure!(
+        session(
+            runtime,
+            creds,
+            Some(provision),
+            None,
+            SessionMode::DirectoryTarget(Box::new(target)),
+            observe,
+            stop
+        )
+        .await?,
+        "directory relay rejected the connection"
+    );
+    Ok(())
+}
+
 /// Same observed/stop session WITH the local setup backend. The provision is
 /// loaded by the caller before this call and never derived from the wire; this is
 /// the entry the GUI controller uses so it can be a fleet peer too.
@@ -1211,6 +1576,8 @@ async fn run_inner(
     // End that agent when the attempt fails instead of reconnecting without it.
     #[cfg(feature = "fleet-core")]
     let once = once || (history.is_some() && setup.is_none());
+    #[cfg(feature = "fleet-quic")]
+    let once = once || setup.is_some_and(|p| p.candidate_exchange().is_some());
     let mut backoff = 1;
     loop {
         let started = Instant::now();
@@ -1224,7 +1591,7 @@ async fn run_inner(
             setup,
             #[cfg(feature = "fleet-core")]
             history.take(),
-            false,
+            SessionMode::Ordinary,
             observe,
             stop.clone(),
         )

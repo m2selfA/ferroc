@@ -224,6 +224,8 @@ pub struct Snapshot {
     settlement_binding: Option<super::protocol::Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retained: Option<Box<RetainedStageState>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disposal: Option<Box<DisposalIntent>>,
 }
 
 /// A bounded, fence-gated observation of one target journal row.
@@ -296,12 +298,21 @@ impl LocalTargetHistory {
 #[path = "checkpoint_journal.rs"]
 mod checkpoint;
 pub use checkpoint::{PrefixCheckpoint, RetainedStageState};
+#[path = "disposal_journal.rs"]
+mod disposal;
 #[path = "journal_migration.rs"]
 mod migration;
 #[path = "stopped_recovery.rs"]
 mod stopped_recovery;
+pub use disposal::DisposalIntent;
 
 impl Snapshot {
+    pub fn disposal(&self) -> Option<&DisposalIntent> {
+        self.disposal.as_deref()
+    }
+    pub fn disposal_origin(&self) -> Option<&StageReference> {
+        self.disposal().map(DisposalIntent::origin)
+    }
     pub fn retained_stage(&self) -> Option<&RetainedStageState> {
         self.retained.as_deref()
     }
@@ -367,6 +378,10 @@ impl Snapshot {
     }
     fn validate(&self) -> Result<()> {
         self.job.validate()?;
+        if self.disposal.is_some() {
+            return self.validate_disposal();
+        }
+        ensure!(self.version != 14, "disposal row missing intent");
         if let Some(retained) = &self.retained {
             retained.validate(self, self.version)?;
         }
@@ -666,7 +681,19 @@ impl<'c> Journal<'c> {
         ensure!(
             matches!(
                 versions.as_slice(),
-                [1] | [2] | [3] | [4] | [5] | [6] | [7] | [8] | [9] | [10] | [11] | [12] | [13]
+                [1] | [2]
+                    | [3]
+                    | [4]
+                    | [5]
+                    | [6]
+                    | [7]
+                    | [8]
+                    | [9]
+                    | [10]
+                    | [11]
+                    | [12]
+                    | [13]
+                    | [14]
             ),
             "unsupported existing journal schema"
         );
@@ -726,7 +753,19 @@ impl<'c> Journal<'c> {
             ensure!(
                 matches!(
                     versions.as_slice(),
-                    [1] | [2] | [3] | [4] | [5] | [6] | [7] | [8] | [9] | [10] | [11] | [12] | [13]
+                    [1] | [2]
+                        | [3]
+                        | [4]
+                        | [5]
+                        | [6]
+                        | [7]
+                        | [8]
+                        | [9]
+                        | [10]
+                        | [11]
+                        | [12]
+                        | [13]
+                        | [14]
                 ),
                 "unsupported/ambiguous fleet journal schema version"
             );
@@ -760,7 +799,19 @@ impl<'c> Journal<'c> {
         ensure!(
             matches!(
                 versions.as_slice(),
-                [1] | [2] | [3] | [4] | [5] | [6] | [7] | [8] | [9] | [10] | [11] | [12] | [13]
+                [1] | [2]
+                    | [3]
+                    | [4]
+                    | [5]
+                    | [6]
+                    | [7]
+                    | [8]
+                    | [9]
+                    | [10]
+                    | [11]
+                    | [12]
+                    | [13]
+                    | [14]
             ),
             "inventory schema unsupported"
         );
@@ -813,16 +864,17 @@ impl<'c> Journal<'c> {
         };
         ensure!(
             schema.len() == 1
-                && (1..=13).contains(&schema[0])
+                && (1..=14).contains(&schema[0])
                 && i64::from(s.version) <= schema[0]
                 && (!(s.job.overwrite && s.version >= 7) || schema[0] >= 10)
                 && (!s
                     .provenance_stage()
                     .and_then(|r| r.allocation())
                     .is_some_and(|a| a.is_anonymous())
-                    || matches!(schema[0], 11..=13))
+                    || matches!(schema[0], 11..=14))
                 && (s.retained.is_none() || schema[0] >= 12)
-                && (s.retained.as_ref().is_none_or(|r| r.migration.is_none()) || schema[0] == 13),
+                && (s.retained.as_ref().is_none_or(|r| r.migration.is_none()) || schema[0] >= 13)
+                && (s.disposal.is_none() || schema[0] >= 14),
             "journal row exceeds schema gate"
         );
         ensure!(
@@ -899,6 +951,10 @@ impl<'c> Journal<'c> {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut s = Self::load(&tx, key)?.context("unknown fleet journal job")?;
         ensure!(
+            s.disposal.is_none(),
+            "disposal intent blocks ordinary journal mutation"
+        );
+        ensure!(
             s.owner == self.owner && s.revision == revision,
             "journal owner/revision conflict"
         );
@@ -974,6 +1030,7 @@ impl<'c> Journal<'c> {
             settlement_origin: None,
             settlement_binding: None,
             retained: None,
+            disposal: None,
         };
         s.validate()?;
         let body = serde_json::to_string(&s)?;
@@ -1073,7 +1130,7 @@ impl<'c> Journal<'c> {
             );
             ensure!(
                 c.execute(
-                    if anonymous { "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(12,13) THEN version ELSE 11 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13)" } else { "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(4,5,6,7,8,9,10,11,12,13) THEN version ELSE 3 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13)" },
+                    if anonymous { "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(12,13,14) THEN version ELSE 11 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13,14)" } else { "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(4,5,6,7,8,9,10,11,12,13,14) THEN version ELSE 3 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13,14)" },
                     []
                 )? == 1,
                 "ambiguous allocation schema"
@@ -1180,6 +1237,34 @@ impl<'c> Journal<'c> {
         result
     }
 
+    /// Explicit local v3 stage disposal, with empty or exact-content approval,
+    /// under an IMMEDIATE row transaction. No v4 receive-state conversion.
+    /// The original file may be gone even when SQL later fails; rollback retains
+    /// the full allocation. A later explicit absence release remains separate.
+    #[cfg(windows)]
+    pub(super) fn discard_empty_reference(
+        &mut self,
+        key: &JobKey,
+        revision: u64,
+        policy: &crate::config::Policy,
+        approval: &super::discard_empty::EmptyStageApproval,
+    ) -> Result<Snapshot> {
+        let fence = self.fence.context("empty discard requires native fence")?;
+        let mut held_parent = None;
+        let result = self.change(key, revision, |s, c| {
+            fence.check_connection(c)?;
+            let (record, parent) = super::discard_empty::remove(s, fence, policy, approval)?;
+            held_parent = Some(parent);
+            s.stage = None;
+            s.absence_release = Some(record);
+            s.phase = Phase::Cancelled;
+            fence.check_connection(c)?;
+            Ok(())
+        });
+        drop(held_parent);
+        result
+    }
+
     // Crash-persistent receive marker BEFORE any writable capability/DATA. Old
     // v3 readers must refuse schema4; count is NOT persisted interval coverage.
     pub(super) fn begin_receive(&mut self, key: &JobKey, revision: u64) -> Result<Snapshot> {
@@ -1203,7 +1288,7 @@ impl<'c> Journal<'c> {
             );
             ensure!(
                 c.execute(
-                    "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(5,6,7,8,9,10,11,12,13) THEN version ELSE 4 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13)",
+                    "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(5,6,7,8,9,10,11,12,13,14) THEN version ELSE 4 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13,14)",
                     []
                 )? == 1,
                 "ambiguous receive schema"
@@ -1250,7 +1335,7 @@ impl<'c> Journal<'c> {
                 .to_owned();
             ensure!(
                 c.execute(
-                    "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(6,7,8,9,10,11,12,13) THEN version ELSE 5 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13)",
+                    "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(6,7,8,9,10,11,12,13,14) THEN version ELSE 5 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13,14)",
                     []
                 )? == 1,
                 "ambiguous seal schema"
@@ -1301,7 +1386,7 @@ impl<'c> Journal<'c> {
             );
             ensure!(
                 c.execute(
-                    "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(7,8,9,10,11,12,13) THEN version ELSE 6 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13)",
+                    "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(7,8,9,10,11,12,13,14) THEN version ELSE 6 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13,14)",
                     []
                 )? == 1,
                 "ambiguous intent schema"
@@ -1340,9 +1425,9 @@ impl<'c> Journal<'c> {
             // version 7 and treat a replacing rename as a no-clobber one. The
             // pre-image was re-checked under this same gate immediately before.
             let statement = if s.job.overwrite {
-                "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(11,12,13) THEN version ELSE 10 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13)"
+                "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(11,12,13,14) THEN version ELSE 10 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13,14)"
             } else {
-                "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(8,9,10,11,12,13) THEN version ELSE 7 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13)"
+                "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(8,9,10,11,12,13,14) THEN version ELSE 7 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13,14)"
             };
             ensure!(
                 c.execute(statement, [])? == 1,
@@ -1391,7 +1476,7 @@ impl<'c> Journal<'c> {
             fence.check_connection(c)?;
             ensure!(
                 c.execute(
-                    "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(9,10,11,12,13) THEN version ELSE 8 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13)",
+                    "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(9,10,11,12,13,14) THEN version ELSE 8 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13,14)",
                     []
                 )? == 1,
                 "ambiguous target observation schema"
@@ -1447,7 +1532,7 @@ impl<'c> Journal<'c> {
             fence.check_connection(c)?;
             ensure!(
                 c.execute(
-                    "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(10,11,12,13) THEN version ELSE 9 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13)",
+                    "UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(10,11,12,13,14) THEN version ELSE 9 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13,14)",
                     []
                 )? == 1,
                 "ambiguous settlement schema"
@@ -1506,6 +1591,29 @@ impl<'c> Journal<'c> {
             Ok(())
         })
     }
+    pub(crate) fn request_receiver_stop(
+        &mut self,
+        key: &JobKey,
+        revision: u64,
+        received: u64,
+    ) -> Result<Snapshot> {
+        self.change(key, revision, |s, _| {
+            ensure!(
+                s.version == 4
+                    && s.phase == Phase::Transferring
+                    && s.data_seal.is_none()
+                    && s.intent.is_none()
+                    && s.receipt.is_none()
+                    && received >= s.received
+                    && received <= s.job.bytes_total,
+                "stop cannot cancel sealed/committing or stale receive state"
+            );
+            s.received = received;
+            s.phase = Phase::CancelRequested;
+            Ok(())
+        })
+    }
+
     pub fn cancel(&mut self, key: &JobKey, revision: u64) -> Result<Snapshot> {
         self.change(key, revision, |s, _| {
             s.phase = match s.phase {
@@ -1601,7 +1709,7 @@ impl<'c> Journal<'c> {
                 file: Uuid::parse_str(parts[2])?,
             };
             let mut s = Self::load(&tx, &key)?.context("lost recovery row")?;
-            if s.owner != stopped || s.is_migrated_origin() {
+            if s.owner != stopped || s.is_migrated_origin() || s.disposal.is_some() {
                 continue;
             }
             let old = s.revision;

@@ -66,6 +66,7 @@ impl StoppedCreators {
 
 #[derive(Default)]
 pub(crate) struct HostRegistration {
+    pub(crate) directory: Option<std::sync::Arc<super::directory_service::DirectoryService>>,
     pub(crate) attached: bool,
     pub(crate) stopped: bool,
     pub(crate) control: std::sync::Weak<HostControl>,
@@ -132,6 +133,8 @@ impl HostControl {
 pub struct FleetHost<'runtime> {
     // Database/guard drop BEFORE attachment releases Runtime's one-host slot.
     database: Mutex<Option<FencedConnection>>,
+    #[cfg(any(windows, target_os = "linux"))]
+    directory_scope: Option<Arc<super::directory_scope::DirectoryScopeFence>>,
     gate: Arc<Mutex<()>>,
     limits: InventoryLimits,
     control: Arc<Mutex<HostStatus>>,
@@ -168,13 +171,47 @@ impl<'r> FleetHost<'r> {
         gate: Arc<Mutex<()>>,
         limits: InventoryLimits,
     ) -> Result<Self> {
+        Self::open_inner(
+            runtime,
+            gate,
+            limits,
+            || OwnerFence::acquire(path)?.open_connection(),
+            #[cfg(any(windows, target_os = "linux"))]
+            None,
+        )
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn open_directory(
+        runtime: &'r Runtime,
+        gate: Arc<Mutex<()>>,
+        limits: InventoryLimits,
+        scope: Arc<super::directory_scope::DirectoryScopeFence>,
+    ) -> Result<Self> {
+        Self::open_inner(
+            runtime,
+            gate,
+            limits,
+            || scope.open_host_connection(),
+            Some(scope.clone()),
+        )
+    }
+
+    fn open_inner(
+        runtime: &'r Runtime,
+        gate: Arc<Mutex<()>>,
+        limits: InventoryLimits,
+        open: impl FnOnce() -> Result<FencedConnection>,
+        #[cfg(any(windows, target_os = "linux"))] directory_scope: Option<
+            Arc<super::directory_scope::DirectoryScopeFence>,
+        >,
+    ) -> Result<Self> {
         limits.validate()?;
         let mut registration = runtime.fleet_host_claim()?;
         let _fs = gate
             .lock()
             .map_err(|_| anyhow::anyhow!("filesystem gate poisoned"))?;
-        let fence = OwnerFence::acquire(path)?;
-        let mut db = fence.open_connection()?;
+        let mut db = open()?;
         {
             let _journal = db.journal()?;
         }
@@ -193,6 +230,8 @@ impl<'r> FleetHost<'r> {
         let attachment = Attachment { runtime };
         Ok(Self {
             database: Mutex::new(Some(db)),
+            #[cfg(any(windows, target_os = "linux"))]
+            directory_scope,
             gate: gate.clone(),
             limits,
             control,
@@ -597,6 +636,46 @@ impl<'r> FleetHost<'r> {
             db.inspect_allocation(key, &self.attachment.runtime.policy, self.gate.clone())
         })
     }
+    #[cfg(windows)]
+    pub(crate) fn dispose_received_stage(
+        &self,
+        key: &JobKey,
+        approval: super::discard_received::ReceivedDisposalApproval,
+    ) -> Result<Snapshot> {
+        self.with_database(false, |db| {
+            db.dispose_received_stage(
+                key,
+                &self.attachment.runtime.policy,
+                self.gate.clone(),
+                approval,
+            )
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn inspect_empty_discard(&self, key: &JobKey) -> Result<Reconciliation> {
+        self.with_database(false, |db| {
+            db.inspect_empty_discard(key, &self.attachment.runtime.policy, self.gate.clone())
+        })
+    }
+    #[cfg(windows)]
+    pub(crate) fn discard_empty_stage(
+        &self,
+        key: &JobKey,
+        revision: u64,
+        approval: super::discard_empty::EmptyStageApproval,
+    ) -> Result<Snapshot> {
+        self.with_database(false, |db| {
+            db.discard_empty_stage(
+                key,
+                revision,
+                &self.attachment.runtime.policy,
+                self.gate.clone(),
+                approval,
+            )
+        })
+    }
+
     pub fn release_absent_allocation(
         &self,
         key: &JobKey,

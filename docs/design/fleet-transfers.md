@@ -78,11 +78,11 @@ fleet 工具属于**coordinator 层**，不冒充 agent 25 工具或 text `read_
 
 最终路线为 **QUIC 优先 → relay**；不复制自研可靠 UDP ARQ，可靠传输交给 Quinn。UDP 用于候选探测/打洞，文件走认证 QUIC stream。参考项目声明 `quinn="0.11"` 范围，不等于某个 patch 已被 ferroc 编译或通过 glibc 验证。
 
-- 提供 `auto / relay_only / direct_only` 三策略，用后两项做独立控制实验。auto 有明确建链预算，失败理由可见，不用固定 sleep 猜测已连通。不能承诺对称 NAT/CGNAT 一定打通。
+- P3 启用后默认 `auto`：在当前代理策略允许直连时，优先在有限预算内尝试认证 UDP/QUIC，无需额外选择直连。只有 DATA 前的连通性失败才允许提议回落，且不能延长总期限；认证或协议拒绝不回落。保留 `relay_only` / `direct_only` 做独立控制。不能承诺对称 NAT/CGNAT 一定打通。
 - 同 LAN 收集合法候选；公网使用操作员配置的现有 STUN，或在**同一 relay 进程**增加可选 UDP 反射能力，不部署额外 daemon。没有 STUN/未开放 UDP 时仍可用 relay。不能从 TCP/WS 对端端口猜 UDP 映射。公网 STUN 的可达性与隐私应单独记录。候选个数/探测速率/总时长有上限，默认拒绝 loopback、广播、多播、云元数据及未授权链路地址，LAN 范围服从本地政策；loopback 仅显式测试模式开放。不自动改防火墙/UPnP，不把授权 peer 当成任意 UDP 扫描入口。
 - 网络断流后的自动切路必须靠应用 ACK、接收范围及幂等片实现，确认缺失范围后重发；不能仅重新发整个工具调用。v1 最小版本可 fail safely，不支持同任务无损切路时必须标为 relay-only/无续传；最终 auto 验收须覆盖半途 QUIC 断开。
 - QUIC socket/流和控制握手分别设 deadline；区分建链预算、无进展 idle timeout、任务总 deadline。流控等待不是自动认定断链；失败切换不重置总 deadline。
-- **显式代理不绕过。** fleet WSS 使用现有 Network。用户设 `--proxy` 时，默认 relay_only；只有本地明确允许直连才尝试 UDP/QUIC，界面显示该策略。普通 HTTP/SOCKS CONNECT 不作为 QUIC UDP 代理；不实现未验证的 SOCKS UDP ASSOCIATE。
+- **已配置代理不绕过。** fleet WSS 使用现有 Network。显式代理（包括 `FERROC_PROXY`）或未全局豁免的标准代理环境只走 relay；单主机 `NO_PROXY` 例外不是对 UDP 候选的许可。环境模式沿用现有 `NO_PROXY=*` 全局直连语义。普通 HTTP/SOCKS CONNECT 不作为 QUIC UDP 代理；不实现未验证的 SOCKS UDP ASSOCIATE。
 
 ## 7. sync_dir 的安全语义
 
@@ -138,7 +138,7 @@ fleet 工具属于**coordinator 层**，不冒充 agent 25 工具或 text `read_
 | P1 文件传输与四工具 | 预批准 round MCP、独立身份/固定本机时间锚、DATA 原 owner 已接通；新公网TLS3B/8MiB完整双端收据通过；新Linux release两机0B至128MiB全字段核验通过 | 新Linux1GiB目标Completed/SQL与SHA相等，但Source receive failed且无完成观察，不能算双端成功；旧公网128MiB300s失败独立保留；非任意路径授权 |
 | P2 manifest/diff | checksum 默认、quick 任意 mtime 差异、冲突阻断、保留目标额外项；真实100000文件/100页扫描已验，另有99900文件+100目录嵌套树 | ReadSequence不是快照；10万真实扫描不等于10万文件网络apply |
 | P2 目录扫描与 apply | Windows/Linux本机scan/dry-run、精确子树排除、有界分页/owner绑定游标、Windows/Linux只读预检（含本机CLI `fleet-dir preflight`）、显式私密父目录与v10覆盖已实现；人工预批准两文件apply已有本机证据 | MCP sync_dir仍是顺序预批准批次；通用远程扫描/审批/apply、空目录同步、Linux覆盖和大树网络apply仍缺；Linux显式父目录另有独立验收；不删除 |
-| P3 QUIC/NAT | relay-only 是当前实际路线 | 认证 QUIC、候选/STUN、路径计数/切路、UDP/NAT 及回落矩阵均未实现 |
+| P3 QUIC/NAT | stock 仍是 relay-only；隔离候选验证了默认 `auto` 的回环 QUIC mTLS 与代理门禁 | 真实 QUIC DATA、候选/STUN、同任务切路和跨机吞吐仍待验证 |
 | P4 与扩展需求 | MCP 候选与部分 Linux ABI/容器证据已存在 | GUI/HTTP 统一 fleet 入口、tag fleet 交付、独立复核、时钟/部署仍缺；重启续传不在首版承诺内，若按扩展需求实施仍未实现 |
 
 

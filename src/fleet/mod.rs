@@ -15,8 +15,31 @@ pub mod auth;
 pub mod checkpoint_readback;
 pub mod control;
 pub mod crypto;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod directory_apply;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod directory_capacity;
+#[cfg(any(windows, target_os = "linux"))]
+mod directory_capacity_index;
+#[cfg(any(windows, target_os = "linux"))]
+mod directory_capacity_set;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod directory_catalog;
 pub mod directory_cli;
+pub(crate) mod directory_history;
+pub mod directory_observation;
+pub mod directory_plan;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod directory_scope;
+pub mod directory_service;
+#[cfg(windows)]
+pub(crate) mod discard_empty;
+#[cfg(windows)]
+pub(crate) mod discard_received;
+pub(crate) mod disposal_plan;
 pub mod fence;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod file_mtime;
 #[cfg(all(test, windows, feature = "gui"))]
 #[path = "gui_peer_tests.rs"]
 mod gui_peer_tests;
@@ -44,6 +67,7 @@ pub mod manifest_view;
 pub(crate) mod mcp_transfer;
 // Also used by the GUI-independent controller in fleet-core-only builds.
 pub mod operator_approval;
+pub mod peer_stop;
 pub mod protocol;
 pub mod ranges;
 pub mod reconcile;
@@ -83,3 +107,22 @@ pub(crate) mod transport_driver;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "fleet-core")]
+pub mod candidate;
+#[cfg(feature = "fleet-quic")]
+pub mod candidate_exchange;
+#[cfg(feature = "fleet-quic")]
+pub mod quic_probe;
+#[cfg(feature = "fleet-quic")]
+pub mod retirement_vote;
+#[cfg(feature = "fleet-core")]
+pub mod route_strategy;
+#[cfg(feature = "fleet-core")]
+pub mod route_switch;
+#[cfg(feature = "fleet-core")]
+pub mod stun;
+
+#[cfg(all(test, feature = "fleet-core"))]
+#[path = "route_policy_tests.rs"]
+mod route_policy_tests;

@@ -1,5 +1,14 @@
 //! Explicit LOCAL relay routing approvals. Not file/grant issuance or proof of
 //! peer lease installation. Both authenticated current sockets must present.
+#[path = "directory_route_scope.rs"]
+mod directory;
+pub use directory::DirectoryRouteApprovals;
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "route_catalog.rs"]
+mod catalog;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use catalog::CatalogSelection;
+
 use super::{
     job::{LeaseProfile, ValidatedGrant},
     protocol::device_digest,
@@ -34,6 +43,7 @@ struct ApprovalFile {
     profile: Profile,
     ttl_ms: u64,
     resume_condition_digest: Option<[u8; 32]>,
+    fallback_until_ms: Option<u64>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,7 +71,7 @@ impl Approval {
         );
         let ttl_ms = self.ttl.as_millis();
         ensure!(
-            self.grant.job().route == super::job::RoutePolicy::RelayOnly
+            self.grant.job().route.relay_permitted()
                 && (1..=300000).contains(&ttl_ms)
                 && self.ttl == Duration::from_millis(ttl_ms as u64),
             "invalid DATA routing policy/TTL"
@@ -72,7 +82,9 @@ impl Approval {
 /// A strict local file or explicit native call is an OPERATOR route decision,
 /// not something a remote message may deserialize into authority. No automatic reload.
 pub struct ApprovedDataRoutes {
-    entries: Vec<Approval>,
+    entries: Vec<Entry>,
+    #[cfg(any(windows, target_os = "linux"))]
+    catalog: Option<catalog::RouteCatalog>,
 }
 impl ApprovedDataRoutes {
     /// Explicitly mount an initially empty local approval scope. A file with an
@@ -80,6 +92,8 @@ impl ApprovedDataRoutes {
     pub fn empty() -> Self {
         Self {
             entries: Vec::new(),
+            #[cfg(any(windows, target_os = "linux"))]
+            catalog: None,
         }
     }
     pub fn load(path: &Path) -> Result<Self> {
@@ -119,9 +133,32 @@ impl ApprovedDataRoutes {
                 resume_condition_digest,
             };
             approval.validate()?;
-            entries.push(approval);
+            if let Some(until_ms) = a.fallback_until_ms {
+                #[cfg(not(feature = "fleet-quic"))]
+                {
+                    let _ = until_ms;
+                    anyhow::bail!("fallback DATA approval requires fleet-quic");
+                }
+                #[cfg(feature = "fleet-quic")]
+                {
+                    // Sample monotonic first so reading the wall clock cannot
+                    // lengthen this local approval.
+                    let sampled = Instant::now();
+                    let wall =
+                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                    let mut entry = Entry::new(approval);
+                    entry.bind_file_fallback(until_ms, wall, sampled)?;
+                    entries.push(entry);
+                }
+            } else {
+                entries.push(Entry::new(approval));
+            }
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            #[cfg(any(windows, target_os = "linux"))]
+            catalog: None,
+        })
     }
 }
 /// Trusted LOCAL admission handle for one explicitly mounted relay scope.
@@ -164,8 +201,43 @@ impl LocalRouteApprovals {
         self.inner
             .upgrade()
             .context("local DATA approval scope gone")?
-            .approve_local(approval)
+            .approve_local(approval, None)
     }
+    /// Explicit current-round fallback gate. `cutoff` is this host's previously
+    /// approved monotonic limit, never decoded from a socket.
+    #[cfg(feature = "fleet-quic")]
+    pub fn approve_fallback(
+        &self,
+        id: Uuid,
+        source_device: &str,
+        target_device: &str,
+        grant: ValidatedGrant,
+        ttl: Duration,
+        cutoff: Instant,
+    ) -> Result<()> {
+        let now = Instant::now();
+        ensure!(
+            now < cutoff && cutoff.duration_since(now) <= Duration::from_secs(300),
+            "invalid local fallback cutoff"
+        );
+        ensure!(
+            grant.job().route == super::job::RoutePolicy::DirectPreferred,
+            "fallback requires DirectPreferred"
+        );
+        let approval = Approval {
+            id,
+            devices: [source_device.into(), target_device.into()],
+            grant,
+            ttl,
+            resume_condition_digest: None,
+        };
+        approval.validate()?;
+        self.inner
+            .upgrade()
+            .context("local DATA approval scope gone")?
+            .approve_local(approval, Some(cutoff))
+    }
+
     /// Stop future local approvals/presentations and close admitted routes in
     /// this scope. Idempotent; does not wait for socket drain, delete stage data
     /// or settle any peer's journal. Spent history is retained until scope drop.
@@ -177,6 +249,11 @@ impl LocalRouteApprovals {
     }
 }
 struct Entry {
+    catalog_peers: Option<[Peer; 2]>,
+    catalog_expires: Option<Instant>,
+    member: Option<super::directory_history::Member>,
+    directory: Option<Uuid>,
+    drain: Option<super::relay_channel::RouteDrain>,
     approval: Approval,
     peers: [Option<Peer>; 2],
     until: Option<Instant>,
@@ -184,10 +261,59 @@ struct Entry {
     failed: bool,
     delivered: [bool; 2],
     resume: [Option<super::resume_route::RoleResumeProof>; 2],
+    fallback_cutoff: Option<Instant>,
+    fallback_vote: Option<FallbackPresentation>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct FallbackPresentation {
+    pub(crate) decision: [u8; 32],
+    pub(crate) peers: [Peer; 2],
+    pub(crate) until: Instant,
 }
 impl Entry {
+    #[cfg(feature = "fleet-quic")]
+    fn bind_file_fallback(
+        &mut self,
+        until_ms: u64,
+        wall: Duration,
+        sampled: Instant,
+    ) -> Result<()> {
+        let grant = &self.approval.grant;
+        ensure!(
+            grant.job().route == super::job::RoutePolicy::DirectPreferred
+                && self.approval.resume_condition_digest.is_none(),
+            "fallback DATA approval requires a fresh DirectPreferred round"
+        );
+        let remaining = Duration::from_millis(until_ms)
+            .checked_sub(wall)
+            .context("fallback DATA approval expired")?;
+        ensure!(
+            !remaining.is_zero()
+                && remaining <= Duration::from_secs(300)
+                && wall >= Duration::from_millis(grant.grant().issued_at_ms)
+                && until_ms <= grant.grant().expires_at_ms
+                && until_ms <= grant.job().deadline_ms,
+            "fallback DATA cutoff is outside the live grant window"
+        );
+        let until = sampled
+            .checked_add(remaining)
+            .context("invalid local fallback cutoff")?;
+        ensure!(
+            Instant::now() < until,
+            "fallback DATA approval expired while loading"
+        );
+        self.fallback_cutoff = Some(until);
+        Ok(())
+    }
+
     fn new(approval: Approval) -> Self {
         Self {
+            catalog_peers: None,
+            catalog_expires: None,
+            member: None,
+            directory: None,
+            drain: None,
             approval,
             peers: [None, None],
             until: None,
@@ -195,14 +321,21 @@ impl Entry {
             failed: false,
             delivered: [false, false],
             resume: [None, None],
+            fallback_cutoff: None,
+            fallback_vote: None,
         }
     }
 }
 struct RouteState {
+    #[cfg(any(windows, target_os = "linux"))]
+    catalog: Option<catalog::RouteCatalog>,
+    directories: HashMap<Uuid, directory::DirectoryParent>,
     closed: bool,
     entries: HashMap<Uuid, Entry>,
 }
 pub(crate) struct RouteControl {
+    #[cfg(any(windows, target_os = "linux"))]
+    catalog_configured: bool,
     scope: Uuid,
     fleet: Arc<FleetRelay>,
     state: Mutex<RouteState>,
@@ -215,6 +348,7 @@ pub(crate) struct RouteDelivery {
     digest: [u8; 32],
     secret: Zeroizing<String>,
     resume: Option<super::resume_route::ResumeRouteProofs>,
+    decision: Option<[u8; 32]>,
 }
 impl RouteDelivery {
     pub fn id(&self) -> Uuid {
@@ -228,20 +362,28 @@ impl RouteDelivery {
         if let Some(proofs) = &self.resume {
             frame["resume"] = serde_json::to_value(proofs).expect("public resume proofs serialize");
         }
+        if let Some(decision) = self.decision {
+            frame["fallbackDecision"] = serde_json::json!(decision);
+        }
         frame
     }
 }
 impl RouteControl {
     pub fn new(scope: Uuid, fleet: Arc<FleetRelay>, local: ApprovedDataRoutes) -> Self {
         Self {
+            #[cfg(any(windows, target_os = "linux"))]
+            catalog_configured: local.catalog.is_some(),
             scope,
             fleet,
             state: Mutex::new(RouteState {
+                #[cfg(any(windows, target_os = "linux"))]
+                catalog: local.catalog,
+                directories: HashMap::new(),
                 closed: false,
                 entries: local
                     .entries
                     .into_iter()
-                    .map(|a| (a.id, Entry::new(a)))
+                    .map(|entry| (entry.approval.id, entry))
                     .collect(),
             }),
         }
@@ -251,7 +393,7 @@ impl RouteControl {
             inner: Arc::downgrade(self),
         }
     }
-    fn approve_local(&self, approval: Approval) -> Result<()> {
+    fn approve_local(&self, approval: Approval, fallback_cutoff: Option<Instant>) -> Result<()> {
         let digest = approval.grant.digest();
         let job = approval.grant.job().digest()?;
         let mut state = self
@@ -259,9 +401,23 @@ impl RouteControl {
             .lock()
             .map_err(|_| anyhow::anyhow!("DATA control poisoned"))?;
         ensure!(!state.closed, "DATA approval scope stopped");
+        #[cfg(any(windows, target_os = "linux"))]
         ensure!(
-            state.entries.len() < MAX_APPROVALS,
+            state.catalog.is_none(),
+            "catalog mount does not accept native route additions"
+        );
+        ensure!(
+            state
+                .entries
+                .values()
+                .filter(|e| e.directory.is_none())
+                .count()
+                < MAX_APPROVALS,
             "DATA approval history full"
+        );
+        ensure!(
+            !state.directory_member(&job),
+            "directory route job requires its original parent approval"
         );
         ensure!(
             !state.entries.contains_key(&approval.id),
@@ -277,7 +433,10 @@ impl RouteControl {
                 "DATA approval job spent"
             );
         }
-        state.entries.insert(approval.id, Entry::new(approval));
+        let id = approval.id;
+        let mut entry = Entry::new(approval);
+        entry.fallback_cutoff = fallback_cutoff;
+        state.entries.insert(id, entry);
         Ok(())
     }
     fn stop_local(&self) -> Result<bool> {
@@ -295,6 +454,57 @@ impl RouteControl {
         }
         Ok(true)
     }
+    pub(crate) fn directory_setup_member(
+        &self,
+        broker_scope: Uuid,
+        id: Uuid,
+    ) -> Result<Option<super::directory_history::Member>> {
+        ensure!(
+            broker_scope == self.scope,
+            "directory setup broker scope differs"
+        );
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("DATA control poisoned"))?;
+        ensure!(!state.closed, "DATA control stopped");
+        let Some(e) = state.entries.get(&id) else {
+            return Ok(None);
+        };
+        if let Some(member) = &e.member {
+            ensure!(
+                !e.failed && !e.activated,
+                "directory route not available for setup"
+            );
+            member.verify(id, &e.approval.grant)?;
+        }
+        Ok(e.member.clone())
+    }
+    #[cfg(feature = "fleet-quic")]
+    pub(crate) fn fallback_frame_scope(
+        &self,
+        id: Uuid,
+        now: Instant,
+    ) -> Result<([u8; 32], Instant)> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("DATA control poisoned"))?;
+        ensure!(!state.closed, "DATA approval scope stopped");
+        let e = state
+            .entries
+            .get(&id)
+            .context("fallback control round not approved")?;
+        let until = e
+            .fallback_cutoff
+            .context("fallback control mode not approved")?;
+        ensure!(
+            now < until && !e.failed && !e.activated,
+            "fallback control approval expired or spent"
+        );
+        Ok((e.approval.grant.digest(), until))
+    }
+
     pub fn scope(&self) -> Uuid {
         self.scope
     }
@@ -316,6 +526,30 @@ impl RouteControl {
         now: Instant,
         resume: Option<super::resume_route::RoleResumeProof>,
     ) -> Result<Option<[RouteDelivery; 2]>> {
+        self.present_inner(id, digest, actor, now, resume, None)
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(crate) fn present_fallback(
+        &self,
+        id: Uuid,
+        digest: [u8; 32],
+        actor: Peer,
+        now: Instant,
+        present: FallbackPresentation,
+    ) -> Result<Option<[RouteDelivery; 2]>> {
+        self.present_inner(id, digest, actor, now, None, Some(present))
+    }
+
+    fn present_inner(
+        &self,
+        id: Uuid,
+        digest: [u8; 32],
+        actor: Peer,
+        now: Instant,
+        resume: Option<super::resume_route::RoleResumeProof>,
+        fallback: Option<FallbackPresentation>,
+    ) -> Result<Option<[RouteDelivery; 2]>> {
         let mut state = self
             .state
             .lock()
@@ -333,6 +567,16 @@ impl RouteControl {
             .position(|d| d == &actor.device)
             .context("DATA presenter not approved")?;
         ensure!(
+            e.catalog_peers
+                .as_ref()
+                .is_none_or(|peers| peers[role] == actor),
+            "DATA presenter differs from the catalog connection"
+        );
+        ensure!(
+            e.catalog_expires.is_none_or(|expires| now < expires),
+            "relay catalog expired before DATA admission"
+        );
+        ensure!(
             digest == e.approval.grant.digest(),
             "DATA grant differs from local approval"
         );
@@ -346,6 +590,31 @@ impl RouteControl {
             e.failed = true;
             anyhow::bail!("DATA presentation expired");
         }
+        let fallback_limit = match (e.fallback_cutoff, fallback) {
+            (None, None) => None,
+            (Some(local), Some(vote)) => {
+                let until = local.min(vote.until);
+                ensure!(
+                    vote.peers[role] == actor
+                        && vote
+                            .peers
+                            .iter()
+                            .zip(&e.approval.devices)
+                            .all(|(p, d)| &p.device == d),
+                    "fallback presenters differ from completed setup"
+                );
+                if now >= until
+                    || vote.decision == [0; 32]
+                    || e.fallback_vote.as_ref().is_some_and(|old| old != &vote)
+                {
+                    e.failed = true;
+                    anyhow::bail!("fallback decision conflict/expired");
+                }
+                e.fallback_vote = Some(vote);
+                Some(until)
+            }
+            _ => anyhow::bail!("fallback presentation mode differs from local approval"),
+        };
         match (&resume, e.approval.resume_condition_digest) {
             (None, None) => {}
             (Some(proof), Some(expected)) => {
@@ -371,18 +640,21 @@ impl RouteControl {
         let peers = [source.clone(), target.clone()];
         // No implicit approval, no grant from the wire. Failure is consumed too.
         e.failed = true;
-        let tickets = self.fleet.approve_local(
+        let (tickets, drain) = self.fleet.approve_scoped_capped(
             &e.approval.grant,
             &e.approval.devices[0],
             &e.approval.devices[1],
             e.approval.ttl,
+            e.member.as_ref(),
+            fallback_limit,
         )?;
+        e.drain = Some(drain);
         e.activated = true;
         e.failed = false;
-        e.until = Some(
-            now.checked_add(e.approval.ttl)
-                .context("DATA route deadline overflow")?,
-        );
+        let delivery_limit = now
+            .checked_add(e.approval.ttl)
+            .context("DATA route deadline overflow")?;
+        e.until = Some(fallback_limit.map_or(delivery_limit, |cap| cap.min(delivery_limit)));
         let resume = match &e.resume {
             [Some(a), Some(b)] => Some(super::resume_route::ResumeRouteProofs {
                 condition_digest: a.condition_digest,
@@ -399,6 +671,7 @@ impl RouteControl {
             digest,
             secret: Zeroizing::new(secret.to_owned()),
             resume: resume.clone(),
+            decision: e.fallback_vote.as_ref().map(|v| v.decision),
         };
         Ok(Some([
             make(0, tickets.source.expose_secret()),

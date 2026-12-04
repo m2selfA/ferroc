@@ -76,6 +76,80 @@ impl TrustedTimeAnchor {
             latest_ms,
         })
     }
+    fn project(&self, last: ClockSample, current: ClockSample) -> Result<Bounds> {
+        ensure!(
+            current.mono >= last.mono && current.wall >= last.wall,
+            "fleet local clock moved backwards"
+        );
+        let mono = current
+            .mono
+            .checked_duration_since(self.sample.mono)
+            .context("monotonic sample predates anchor")?;
+        let wall = current
+            .wall
+            .duration_since(self.sample.wall)
+            .context("wall sample predates anchor")?;
+        let low = floor_ms(mono)?.min(floor_ms(wall)?);
+        let high = ceil_ms(mono)?.max(ceil_ms(wall)?);
+        ensure!(
+            high - low <= MAX_CLOCK_DIVERGENCE_MS,
+            "fleet clock divergence/suspend exceeds bound"
+        );
+        Ok(Bounds {
+            earliest: self
+                .earliest_ms
+                .checked_add(low)
+                .context("trusted time lower overflow")?,
+            latest: self
+                .latest_ms
+                .checked_add(high)
+                .context("trusted time upper overflow")?,
+        })
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn check_catalog_window(
+        &self,
+        last: ClockSample,
+        current: ClockSample,
+        issued: u64,
+        deadline: u64,
+    ) -> Result<()> {
+        let bounds = self.project(last, current)?;
+        ensure!(
+            bounds.earliest >= issued && bounds.latest < deadline,
+            "local clock interval outside fixed directory window"
+        );
+        Ok(())
+    }
+}
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[test]
+fn same_catalog_anchor_rejects_expiry_and_backwards_wall_across_members() {
+    let initial = ClockSample::now();
+    let anchor = TrustedTimeAnchor::approved_window(initial, 999, 1001).unwrap();
+    let next = initial.shifted(Duration::from_millis(8), Duration::from_millis(8));
+    anchor
+        .check_catalog_window(initial, next, 999, 1010)
+        .unwrap();
+    let at_expiry = initial.shifted(Duration::from_millis(9), Duration::from_millis(9));
+    assert!(
+        anchor
+            .check_catalog_window(next, at_expiry, 999, 1010)
+            .is_err()
+    );
+    // New wall time still follows the approval, but predates the previous member.
+    let backwards = next.rollback(Duration::from_millis(1), Duration::from_millis(1));
+    assert!(
+        anchor
+            .check_catalog_window(next, backwards, 999, 1010)
+            .is_err()
+    );
+    let divergent = initial.shifted(Duration::from_millis(10), Duration::from_millis(2011));
+    assert!(
+        anchor
+            .check_catalog_window(next, divergent, 999, u64::MAX)
+            .is_err()
+    );
 }
 #[derive(Clone, Copy, Debug)]
 struct Bounds {
@@ -158,38 +232,7 @@ impl LeaseClock {
     }
     fn observe(&mut self, s: ClockSample) -> Result<Bounds> {
         ensure!(!self.poisoned, "fleet local clock continuity lost");
-        let result = (|| {
-            ensure!(
-                s.mono >= self.last.mono && s.wall >= self.last.wall,
-                "fleet local clock moved backwards"
-            );
-            let mono = s
-                .mono
-                .checked_duration_since(self.anchor.sample.mono)
-                .context("monotonic sample predates anchor")?;
-            let wall = s
-                .wall
-                .duration_since(self.anchor.sample.wall)
-                .context("wall sample predates anchor")?;
-            let low = floor_ms(mono)?.min(floor_ms(wall)?);
-            let high = ceil_ms(mono)?.max(ceil_ms(wall)?);
-            ensure!(
-                high - low <= MAX_CLOCK_DIVERGENCE_MS,
-                "fleet clock divergence/suspend exceeds bound"
-            );
-            Ok(Bounds {
-                earliest: self
-                    .anchor
-                    .earliest_ms
-                    .checked_add(low)
-                    .context("trusted time lower overflow")?,
-                latest: self
-                    .anchor
-                    .latest_ms
-                    .checked_add(high)
-                    .context("trusted time upper overflow")?,
-            })
-        })();
+        let result = self.anchor.project(self.last, s);
         self.last = s;
         if result.is_err() {
             self.poisoned = true;
@@ -421,6 +464,24 @@ impl LeasedRecords {
     }
     pub fn open_record(&mut self, bytes: &[u8]) -> Result<PeerRecord> {
         self.open_record_between(bytes, ClockSample::now(), ClockSample::now)
+    }
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn check_candidate_window(&mut self, issued: u64, expires: u64) -> Result<()> {
+        ensure!(
+            !self.activity_started && self.epoch_count() == 1,
+            "candidate requires unused original records"
+        );
+        let b = self.clock.check(Kind::Finish, ClockSample::now())?;
+        let grant = self.grant();
+        ensure!(
+            grant.grant().issued_at_ms <= issued
+                && issued <= b.earliest
+                && b.latest < expires
+                && expires <= grant.grant().expires_at_ms
+                && expires <= grant.job().deadline_ms,
+            "candidate window outside current trusted interval or grant"
+        );
+        Ok(())
     }
     /// Check AT commit admission, after readback and under the actual fs gate.
     /// This is not a reusable permit nor an implementation of that IO boundary.

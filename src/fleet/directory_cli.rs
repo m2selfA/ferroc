@@ -26,6 +26,48 @@ pub struct DirectoryArgs {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Produce one unsigned, fixed per-file handoff from complete observations. No approval or IO.
+    #[cfg(any(windows, target_os = "linux"))]
+    Draft {
+        #[arg(long)]
+        source_observation: PathBuf,
+        #[arg(long)]
+        target_observation: PathBuf,
+        #[arg(long)]
+        constraints: PathBuf,
+        #[arg(long)]
+        options: PathBuf,
+    },
+    /// Rebuild and verify a directory handoff; descriptive summary only.
+    #[cfg(any(windows, target_os = "linux"))]
+    Review {
+        #[arg(long)]
+        catalog: PathBuf,
+    },
+    /// Validate complete remote scan pages and emit a review-only planId. No scan or apply.
+    Plan {
+        #[arg(long)]
+        source_observation: PathBuf,
+        #[arg(long)]
+        target_observation: PathBuf,
+        #[arg(long)]
+        constraints: PathBuf,
+    },
+    /// Review file batches against one existing managed target journal. No apply.
+    #[cfg(any(windows, target_os = "linux"))]
+    CapacityPlan(super::directory_capacity::CapacityArgs),
+    /// Review multiple explicitly bound partitions without pooling journal slots.
+    #[cfg(any(windows, target_os = "linux"))]
+    CapacitySet {
+        #[arg(long)]
+        request: PathBuf,
+    },
+    /// Index archived capacity-set groups. No database read or execution permission.
+    #[cfg(any(windows, target_os = "linux"))]
+    CapacityIndex {
+        #[arg(long)]
+        request: PathBuf,
+    },
     /// Emit LOCAL Windows/Linux manifest pages as NDJSON, then a complete-stream digest.
     Scan {
         #[arg(long)]
@@ -66,6 +108,9 @@ struct ViewArgs {
     /// Exact relative UTF8 subtree (repeatable), NOT glob/gitignore/case folding.
     #[arg(long)]
     exclude_subtree: Vec<String>,
+    /// Include observed directory mtime; default output format is unchanged.
+    #[arg(long)]
+    include_directory_mtime: bool,
     /// Per-root read budget, hard maximum 1 GiB. No automatic widening.
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     max_hashed_bytes: u64,
@@ -210,6 +255,71 @@ pub fn run<W: Write>(runtime: &Runtime, args: DirectoryArgs, writer: &mut W) -> 
     // dispatched after both manifests exist.
     let mut preflight_dirs = None;
     let (root, target, quick, view) = match args.action {
+        #[cfg(any(windows, target_os = "linux"))]
+        Action::Draft {
+            source_observation,
+            target_observation,
+            constraints,
+            options,
+        } => {
+            let draft = super::directory_catalog::DirectoryCatalog::draft_files(
+                &source_observation,
+                &target_observation,
+                &constraints,
+                &options,
+            )?;
+            let bytes = draft.to_bytes()?;
+            writer.write_all(&bytes)?;
+            writer.flush()?;
+            return Ok(());
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        Action::Review { catalog } => {
+            let catalog = super::directory_catalog::DirectoryCatalog::load(&catalog)?;
+            serde_json::to_writer(&mut *writer, &catalog.summary())?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            return Ok(());
+        }
+        Action::Plan {
+            source_observation,
+            target_observation,
+            constraints,
+        } => {
+            let plan = super::directory_plan::from_files(
+                &source_observation,
+                &target_observation,
+                &constraints,
+            )?;
+            serde_json::to_writer(&mut *writer, &plan)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            return Ok(());
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        Action::CapacityPlan(args) => {
+            let capacity = runtime.plan_directory_capacity(&args)?;
+            serde_json::to_writer(&mut *writer, &capacity)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            return Ok(());
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        Action::CapacityIndex { request } => {
+            let index = super::directory_capacity_index::from_file(&request)?;
+            serde_json::to_writer(&mut *writer, &index)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            return Ok(());
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        Action::CapacitySet { request } => {
+            let set = super::directory_capacity_set::from_file(runtime, &request)?;
+            serde_json::to_writer(&mut *writer, &set)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            return Ok(());
+        }
         Action::Scan { root, view } => (root, None, false, view),
         Action::DryRun {
             source_root,
@@ -249,6 +359,7 @@ pub fn run<W: Write>(runtime: &Runtime, args: DirectoryArgs, writer: &mut W) -> 
     };
     let scan_limits = ScanLimits {
         max_hashed_bytes: view.max_hashed_bytes,
+        include_directory_mtime: view.include_directory_mtime,
         ..ScanLimits::default()
     };
     ensure!(

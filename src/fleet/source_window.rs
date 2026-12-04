@@ -78,6 +78,21 @@ struct RenewState {
     accepted: bool,
 }
 impl<'r> SourceWindow<'r> {
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn current_grant(&self) -> &super::job::ValidatedGrant {
+        self.source.current_grant()
+    }
+    pub(crate) fn directory_binding(
+        &self,
+        runtime: &crate::runtime::Runtime,
+        job: &super::job::JobSpec,
+        id: &str,
+    ) -> bool {
+        !self.faulted
+            && self.negotiated.is_none()
+            && self.pending.is_empty()
+            && self.source.directory_binding(runtime, job, id)
+    }
     pub fn new(source: SourceFile<'r>, window_chunks: u8) -> Result<Self> {
         Self::build(source, window_chunks, false)
     }
@@ -432,6 +447,17 @@ impl<'r> SourceWindow<'r> {
             },
             _ => anyhow::bail!("source flow requires authenticated target control"),
         }
+    }
+    /// Consume the window and close source IO. No queued DATA is re-encoded.
+    pub fn stop(
+        mut self,
+        reason: super::control::CancelReason,
+    ) -> Result<super::peer_stop::AwaitingStop> {
+        self.live()?;
+        ensure!(self.renewal.is_none(), "stop during renewal is unsupported");
+        self.source
+            .into_stop(reason)?
+            .with_received_floor(self.peer_received)
     }
     /// Consumes IO only after all DATA is peer-reported contiguous. Returned
     /// AwaitingCommit still needs its separate authenticated FINAL ACK.

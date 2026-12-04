@@ -1,4 +1,6 @@
 use super::*;
+#[path = "directory_route_tests.rs"]
+mod directory_route_tests;
 use crate::fleet::job::{FileGrant, JobSpec};
 use serde_json::{Value, json};
 fn fixture(n: u128) -> (Value, ValidatedGrant) {
@@ -553,4 +555,229 @@ fn config_is_strict_local_bounded_unique_single_owner() {
     let p = d.path().join("oversized");
     std::fs::write(&p, vec![b' '; 65537]).unwrap();
     assert!(ApprovedDataRoutes::load(&p).is_err());
+}
+
+#[cfg(all(feature = "fleet-quic", target_os = "linux"))]
+#[tokio::test]
+#[ignore = "requires a same-source FERROC_TEST_BINARY stock CLI"]
+async fn fallback_file_stock_relay_validates_before_opening_db_and_listening() -> Result<()> {
+    use std::{fs, process::Stdio};
+    use tokio::{process::Command, time::timeout};
+
+    let d = tempfile::tempdir()?;
+    let binary = std::env::var_os("FERROC_TEST_BINARY").context("FERROC_TEST_BINARY missing")?;
+    let binary = Path::new(&binary).canonicalize()?;
+    let config = d.path().join("routes.json");
+    let db = d.path().join("relay.sqlite");
+    let log = d.path().join("relay.stderr");
+    let command = || {
+        let mut cmd = Command::new(&binary);
+        cmd.args([
+            "relay",
+            "--bind",
+            "127.0.0.1:0",
+            "--public-url",
+            "http://127.0.0.1:3210",
+            "--fleet-setup",
+            "--fleet-data-config",
+        ])
+        .arg(&config)
+        .arg("--db")
+        .arg(&db)
+        .env("FERROC_ADMIN_PASSWORD", "PUBLIC_FALLBACK_APPROVAL_TEST")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+        cmd
+    };
+    let (mut denied, now) = fallback_file_fixture();
+    denied["approvals"][0]["fallbackUntilMs"] = json!(now - 1);
+    fs::write(&config, serde_json::to_vec(&denied)?)?;
+    let out = timeout(Duration::from_secs(5), command().output()).await??;
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(
+        stderr.contains("fallback DATA approval expired"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("listening"));
+    assert!(!db.exists());
+
+    let (mut approved, now) = fallback_file_fixture();
+    approved["approvals"][0]["fallbackUntilMs"] = json!(now + 55_000);
+    fs::write(&config, serde_json::to_vec(&approved)?)?;
+    let started = Instant::now();
+    let mut child = command()
+        .stderr(fs::File::create(&log)?)
+        .stdout(Stdio::null())
+        .spawn()?;
+    // The debug CLI hashes its admin password before it binds the listener.
+    let addr: std::net::SocketAddr = timeout(Duration::from_secs(30), async {
+        loop {
+            let stderr = fs::read_to_string(&log)?;
+            if let Some(addr) = stderr
+                .split_inclusive('\n')
+                .filter(|l| l.ends_with('\n'))
+                .find_map(|l| l.strip_prefix("ferroc native relay preview listening on "))
+            {
+                return Ok::<_, anyhow::Error>(addr.trim_end().parse()?);
+            }
+            ensure!(child.try_wait()?.is_none(), "relay exited: {stderr}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "approved relay did not listen: {:?}; stderr={:?}",
+            child.try_wait(),
+            fs::read_to_string(&log)
+        )
+    })??;
+    let ready_ms = started.elapsed().as_millis();
+    let pid = child.id().context("relay PID vanished")?;
+    assert_eq!(fs::read_link(format!("/proc/{pid}/exe"))?, binary);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await?
+            .status(),
+        200
+    );
+    assert!(db.is_file());
+    assert_eq!(unsafe { libc::kill(i32::try_from(pid)?, libc::SIGINT) }, 0);
+    let status = timeout(Duration::from_secs(10), child.wait()).await??;
+    assert_eq!(status.code(), Some(0));
+    println!(
+        "\nSTOCK_FALLBACK_RELAY: expired exit=1 before database/listener; approved health=200 exit=0 ready_ms={ready_ms}; image={}",
+        binary.display()
+    );
+    Ok(())
+}
+
+fn fallback_file_fixture() -> (Value, u64) {
+    let (mut file, _) = fixture(91);
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let approval = &mut file["approvals"][0];
+    approval["round"]["job"]["route"] = json!("directPreferred");
+    approval["round"]["job"]["deadlineMs"] = json!(now + 90_000);
+    approval["round"]["issuedAtMs"] = json!(now - 100);
+    approval["round"]["leaseMs"] = json!(60_000);
+    approval["fallbackUntilMs"] = json!(now + 30_000);
+    (file, now)
+}
+
+#[cfg(feature = "fleet-quic")]
+#[test]
+fn fallback_file_binds_original_cutoff_and_disables_ordinary_presentations() {
+    let (file, _) = fallback_file_fixture();
+    let before = Instant::now();
+    let routes = load(&file).unwrap();
+    let id = routes.entries[0].approval.id;
+    let expected = routes.entries[0].fallback_cutoff.unwrap();
+    let c = RouteControl::new(Uuid::new_v4(), Arc::new(FleetRelay::new()), routes);
+    let (digest, until) = c.fallback_frame_scope(id, before).unwrap();
+    assert_eq!(expected, until);
+    assert!((before + Duration::from_secs(25)..before + Duration::from_secs(31)).contains(&until));
+    assert_eq!(
+        c.fallback_frame_scope(id, until - Duration::from_millis(1))
+            .unwrap(),
+        (digest, until)
+    );
+    assert!(c.fallback_frame_scope(id, until).is_err());
+    let result = c.present(id, digest, peer("route-a"), before);
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("fallback presentation mode")
+    );
+    assert_eq!(c.fleet.test_pair_count(), 0);
+    c.stop_local().unwrap();
+    assert!(c.fallback_frame_scope(id, before).is_err());
+}
+
+#[cfg(feature = "fleet-quic")]
+#[test]
+fn fallback_file_rejects_stale_future_wrong_mode_and_recovery_approvals() {
+    let (file, now) = fallback_file_fixture();
+    for invalid in [json!(now - 1), json!(now + 60_001), json!(now + 300_001)] {
+        let mut bad = file.clone();
+        bad["approvals"][0]["fallbackUntilMs"] = invalid;
+        assert!(load(&bad).is_err());
+    }
+    let mut mixed = file.clone();
+    mixed["approvals"][0]["resumeConditionDigest"] = json!(vec![9; 32]);
+    assert!(load(&mixed).is_err());
+    let mut wrong_mode = file.clone();
+    wrong_mode["approvals"][0]["round"]["job"]["route"] = json!("relayOnly");
+    assert!(load(&wrong_mode).is_err());
+    let mut not_yet = file.clone();
+    not_yet["approvals"][0]["round"]["issuedAtMs"] = json!(now + 10_000);
+    assert!(load(&not_yet).is_err());
+    let mut legacy = file.clone();
+    legacy["approvals"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("fallbackUntilMs");
+    assert!(load(&legacy).unwrap().entries[0].fallback_cutoff.is_none());
+}
+
+#[cfg(feature = "fleet-quic")]
+#[test]
+fn fallback_file_does_not_round_the_live_window_or_extend_the_cutoff() {
+    let (file, _) = fallback_file_fixture();
+    let mut entry = load(&file).unwrap().entries.pop().unwrap();
+    let issued = entry.approval.grant.grant().issued_at_ms;
+    let until_ms = issued + 10_000;
+    let sample = Instant::now();
+    let half_ms = Duration::from_micros(500);
+    let issued = Duration::from_millis(issued);
+    assert!(
+        entry
+            .bind_file_fallback(until_ms, issued - half_ms, sample)
+            .is_err()
+    );
+    let wall = issued + half_ms;
+    entry.bind_file_fallback(until_ms, wall, sample).unwrap();
+    assert_eq!(
+        entry.fallback_cutoff,
+        Some(sample + Duration::from_millis(10_000) - half_ms)
+    );
+    assert!(
+        entry
+            .bind_file_fallback(until_ms, Duration::from_millis(until_ms), sample)
+            .is_err()
+    );
+}
+
+#[cfg(not(feature = "fleet-quic"))]
+#[test]
+fn fallback_file_refused_when_quic_feature_is_absent() {
+    let (mut file, _) = fallback_file_fixture();
+    // No DirectOnly parser or unrelated feature gate may explain this rejection.
+    file["approvals"][0]["round"]["job"]["route"] = json!("relayOnly");
+    assert!(
+        load(&file)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("requires fleet-quic")
+    );
+    file["approvals"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("fallbackUntilMs");
+    assert!(load(&file).is_ok());
 }

@@ -33,7 +33,41 @@ impl fmt::Debug for Network {
         f.debug_tuple("Network").field(&self.describe()).finish()
     }
 }
+#[cfg(feature = "fleet-core")]
+const STANDARD_PROXY_ENV: [&str; 6] = [
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+];
+
+#[cfg(all(test, feature = "fleet-core"))]
+pub(crate) fn test_without_proxy_env(command: &mut std::process::Command) {
+    for name in STANDARD_PROXY_ENV
+        .into_iter()
+        .chain(["FERROC_PROXY", "NO_PROXY", "no_proxy"])
+    {
+        command.env_remove(name);
+    }
+}
+
 impl Network {
+    #[cfg(feature = "fleet-core")]
+    pub(crate) fn allows_direct_udp(&self) -> bool {
+        let configured = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        match &self.route {
+            Route::Direct => true,
+            Route::Explicit { .. } => false,
+            // Host-specific HTTP proxy exceptions do not authorize a direct UDP peer.
+            Route::Environment => {
+                !configured("FERROC_PROXY")
+                    && (environment_bypass_all() || !STANDARD_PROXY_ENV.into_iter().any(configured))
+            }
+        }
+    }
+
     pub fn direct() -> Self {
         Self {
             route: Route::Direct,

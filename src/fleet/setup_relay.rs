@@ -31,6 +31,21 @@ enum Request {
         id: Uuid,
         payload: String,
     },
+    #[cfg(feature = "fleet-quic")]
+    Candidate {
+        id: Uuid,
+        payload: String,
+    },
+    #[cfg(feature = "fleet-quic")]
+    Retirement {
+        id: Uuid,
+        payload: String,
+    },
+    #[cfg(feature = "fleet-quic")]
+    Acceptance {
+        id: Uuid,
+        payload: String,
+    },
 }
 /// Current token row AND device tokenHash/not-paused are mandatory, even if the
 /// underlying legacy /ws accepted the token at its initial upgrade.
@@ -68,9 +83,10 @@ fn current(relay: &Relay, broker: &SetupBroker, peer: &Peer) -> Result<Connected
     device_valid(relay, &peer.device, &row.token_hash)?;
     Ok(row)
 }
-pub(super) fn forward(
+pub(super) async fn forward(
     relay: &Arc<Relay>,
     broker: &Arc<SetupBroker>,
+    data: Option<&Arc<crate::fleet::route_control::RouteControl>>,
     device: &str,
     generation: &str,
     raw: &str,
@@ -99,10 +115,105 @@ pub(super) fn forward(
                 .context("native setup peer offline")?;
             let target = Peer::new(&peer_device, &target.generation)?;
             current(relay, broker, &target)?;
-            broker.offer(id, actor, target, payload, now)?
+            #[cfg(any(windows, target_os = "linux"))]
+            let catalog = if let Some(control) = data.filter(|c| c.catalog_configured()) {
+                use crate::fleet::{route_control::CatalogSelection, setup::SetupOffer};
+                ensure!(
+                    control.scope() == broker.scope(),
+                    "relay catalog scope differs"
+                );
+                let offer = SetupOffer::decode(payload.as_bytes())?;
+                Some(
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        loop {
+                            ensure!(
+                                current(relay, broker, &actor)?.route_scope
+                                    == Some(control.scope())
+                                    && current(relay, broker, &target)?.route_scope
+                                        == Some(control.scope()),
+                                "catalog peers did not negotiate DATA"
+                            );
+                            match control.select_catalog_offer(
+                                id,
+                                &actor,
+                                &target,
+                                &offer,
+                                Instant::now(),
+                            )? {
+                                CatalogSelection::Ready(member) => {
+                                    return Ok::<_, anyhow::Error>(member);
+                                }
+                                CatalogSelection::WaitingForDrain => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(5)).await
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .context("previous catalog DATA pair drain deadline")??,
+                )
+            } else {
+                None
+            };
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let catalog = None;
+            let member = if catalog.is_some() {
+                catalog
+            } else {
+                data.map(|c| c.directory_setup_member(broker.scope(), id))
+                    .transpose()?
+                    .flatten()
+            };
+            if let Some(member) = member {
+                broker.offer_scoped(id, actor, target, payload, now, Some(&member))?
+            } else {
+                #[cfg(feature = "fleet-quic")]
+                if current(relay, broker, &actor)?.candidate_enabled
+                    && current(relay, broker, &target)?.candidate_enabled
+                {
+                    broker.offer_for_candidates(id, actor, target, payload, now)?
+                } else {
+                    broker.offer(id, actor, target, payload, now)?
+                }
+                #[cfg(not(feature = "fleet-quic"))]
+                broker.offer(id, actor, target, payload, now)?
+            }
         }
         Request::Response { id, payload } => broker.response(id, &actor, payload, now)?,
         Request::Confirmation { id, payload } => broker.confirmation(id, &actor, payload, now)?,
+        #[cfg(feature = "fleet-quic")]
+        Request::Candidate { id, payload } => {
+            ensure!(
+                current(relay, broker, &actor)?.candidate_enabled,
+                "candidate forwarding not negotiated"
+            );
+            broker.candidate(id, &actor, payload, now)?
+        }
+        #[cfg(feature = "fleet-quic")]
+        request @ (Request::Retirement { .. } | Request::Acceptance { .. }) => {
+            use crate::fleet::setup_broker::{FallbackFrame, Stage};
+            let (id, stage, payload) = match request {
+                Request::Retirement { id, payload } => (id, Stage::Retirement, payload),
+                Request::Acceptance { id, payload } => (id, Stage::Acceptance, payload),
+                _ => unreachable!(),
+            };
+            let control = data.context("fallback DATA control unavailable")?;
+            ensure!(
+                control.scope() == broker.scope(),
+                "fallback control scope mismatch"
+            );
+            let actor_row = current(relay, broker, &actor)?;
+            ensure!(
+                actor_row.candidate_enabled && actor_row.route_scope == Some(control.scope()),
+                "fallback control not negotiated"
+            );
+            broker.fallback_frame(
+                FallbackFrame { id, stage, payload },
+                &actor,
+                control.fallback_frame_scope(id, now)?,
+                now,
+            )?
+        }
     };
     let recipient = match current(relay, broker, delivery.recipient()) {
         Ok(row) => row,
@@ -111,6 +222,13 @@ pub(super) fn forward(
             return Err(error);
         }
     };
+    #[cfg(feature = "fleet-quic")]
+    if delivery.fallback_round().is_some()
+        && !(recipient.candidate_enabled && recipient.route_scope == Some(broker.scope()))
+    {
+        broker.failed(&delivery);
+        anyhow::bail!("fallback recipient not negotiated");
+    }
     // Do not await queue capacity while holding the socket's reader loop; fail
     // closed, retain spent history, and never reconstruct/retry this message.
     if let Err(error) = recipient.tx.try_send(Outbound::Setup(delivery)) {
@@ -137,6 +255,35 @@ pub(super) fn may_deliver(
     current(relay, broker, delivery.recipient())?;
     broker.delivery_allowed(delivery, Instant::now())
 }
+#[cfg(feature = "fleet-quic")]
+pub(super) fn fallback_write_cutoff(
+    relay: &Relay,
+    broker: &SetupBroker,
+    data: Option<&crate::fleet::route_control::RouteControl>,
+    delivery: &Delivery,
+) -> Result<Option<Instant>> {
+    let Some(id) = delivery.fallback_round() else {
+        return Ok(None);
+    };
+    let control = data.context("fallback DATA control unavailable")?;
+    ensure!(
+        control.scope() == broker.scope(),
+        "fallback control scope mismatch"
+    );
+    for peer in [delivery.sender(), delivery.recipient()] {
+        let row = current(relay, broker, peer)?;
+        ensure!(
+            row.candidate_enabled && row.route_scope == Some(control.scope()),
+            "fallback control not negotiated"
+        );
+    }
+    let now = Instant::now();
+    let (grant, approved) = control.fallback_frame_scope(id, now)?;
+    Ok(Some(
+        approved.min(broker.completed_candidate(id, grant, now)?.until),
+    ))
+}
+
 #[cfg(test)]
 #[path = "setup_relay_tests.rs"]
 mod tests;

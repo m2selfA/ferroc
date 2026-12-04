@@ -3,7 +3,7 @@
 //! round BEFORE the agent opens a relay connection.
 use super::{
     identity::{EndpointSlot, Fingerprint, IdentityStore, Protection},
-    job::{FileGrant, JobSpec, LeaseProfile, Permission, RoutePolicy, ValidatedGrant},
+    job::{FileGrant, JobSpec, LeaseProfile, Permission, ValidatedGrant},
     protocol::{Binding, MAX_DATA, device_digest},
     setup::PreparedSetup,
     setup_agent::{ConfiguredSetupPeer, LocalSetupApproval},
@@ -43,6 +43,119 @@ struct File {
     transfer: Option<TransferFile>,
     #[serde(default)]
     history: Option<HistoryFile>,
+    #[cfg(feature = "fleet-quic")]
+    candidate_exchange: Option<CandidateExchangeFile>,
+}
+
+#[cfg(feature = "fleet-quic")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CandidateExchangeFile {
+    server: std::net::SocketAddr,
+    observed_local: Option<std::net::SocketAddr>,
+    local_bind: Option<std::net::SocketAddr>,
+    observed_peer: std::net::SocketAddr,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    direct_quic: Option<DirectQuicFile>,
+    #[serde(default)]
+    allow_relay_fallback: bool,
+}
+
+#[cfg(feature = "fleet-quic")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DirectQuicFile {
+    local_cert_der: PathBuf,
+    local_key_pkcs8_der: PathBuf,
+    peer_ca_der: PathBuf,
+    peer_leaf_sha256: String,
+    server_name: String,
+}
+
+#[cfg(feature = "fleet-quic")]
+pub(crate) struct DirectQuicConfig {
+    trust: super::quic_probe::ProbeTrust,
+    pub(crate) server_name: String,
+}
+
+#[cfg(feature = "fleet-quic")]
+impl DirectQuicConfig {
+    fn load(file: DirectQuicFile) -> Result<Self> {
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
+        use std::io::Read;
+        ensure!(
+            file.server_name.len() <= 253
+                && ServerName::try_from(file.server_name.as_str()).is_ok(),
+            "invalid direct QUIC server name"
+        );
+        let pin = Fingerprint::parse_hex(&file.peer_leaf_sha256)?;
+        for path in [
+            &file.local_cert_der,
+            &file.local_key_pkcs8_der,
+            &file.peer_ca_der,
+        ] {
+            super::fence::local_path(path)?;
+        }
+        let cert = CertificateDer::from(read_bounded(&file.local_cert_der)?);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(read_bounded(&file.peer_ca_der)?))?;
+        let mut key = Zeroizing::new(Vec::new());
+        super::identity::open_private(&file.local_key_pkcs8_der, false)?
+            .take(MAX_CONFIG + 1)
+            .read_to_end(&mut key)?;
+        ensure!(
+            !key.is_empty() && key.len() as u64 <= MAX_CONFIG,
+            "invalid direct QUIC private key size"
+        );
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            std::mem::take(&mut *key),
+        ));
+        let provider = rustls::crypto::ring::default_provider();
+        let signing_key = provider
+            .key_provider
+            .load_private_key(key.clone_key())
+            .context("invalid direct QUIC PKCS#8 key")?;
+        let local_chain = vec![cert];
+        rustls::sign::CertifiedKey::new(local_chain.clone(), signing_key)
+            .keys_match()
+            .context("direct QUIC certificate/key mismatch")?;
+        let peer_leaf_sha256 = pin.bytes();
+        Ok(Self {
+            trust: super::quic_probe::ProbeTrust {
+                local_chain,
+                local_key: key,
+                peer_roots: roots,
+                peer_leaf_sha256,
+            },
+            server_name: file.server_name,
+        })
+    }
+
+    pub(crate) fn trust(&self) -> super::quic_probe::ProbeTrust {
+        super::quic_probe::ProbeTrust {
+            local_chain: self.trust.local_chain.clone(),
+            local_key: self.trust.local_key.clone_key(),
+            peer_roots: self.trust.peer_roots.clone(),
+            peer_leaf_sha256: self.trust.peer_leaf_sha256,
+        }
+    }
+}
+
+#[cfg(feature = "fleet-quic")]
+pub(crate) enum CandidateLocalObservation {
+    Configured(std::net::SocketAddr),
+    Stun(std::net::SocketAddr),
+}
+
+#[cfg(feature = "fleet-quic")]
+pub(crate) struct CandidateExchangeConfig {
+    pub(crate) round: Uuid,
+    pub(crate) peer: String,
+    pub(crate) claim: super::candidate::DirectClaim,
+    pub(crate) local: CandidateLocalObservation,
+    pub(crate) direct: Option<DirectQuicConfig>,
+    pub(crate) allow_relay_fallback: bool,
 }
 /// Explicit history selection for one provisioned round and one local history
 /// object. A bounded retry plan is a separate local opt-in.
@@ -116,6 +229,9 @@ struct HistoryConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TransferFile {
     window_chunks: u8,
+    /// Local opt-in; never read from relay/peer messages.
+    #[serde(default)]
+    cooperative_cancel: bool,
     retained_checkpoint_bytes: Option<u64>,
     /// Explicit local acceptance of Linux anonymous-byte loss on last-FD drop.
     #[serde(default)]
@@ -174,7 +290,7 @@ pub(crate) struct RoundFile {
     issued_at_ms: u64,
     authorization_id: Uuid,
     key_epoch: Uuid,
-    recovery: Option<RecoveryPlan>,
+    pub(super) recovery: Option<RecoveryPlan>,
 }
 /// LOCAL descriptive selection only. This deserialized object cannot construct
 /// a lease, StoppedCreators or a writer. Target admission checks actual same-DB
@@ -187,6 +303,9 @@ pub(crate) struct RecoveryPlan {
     pub(crate) stopped_owner: Option<Uuid>,
     pub(crate) revision: Option<u64>,
     pub(crate) max_prefix_bytes: u64,
+    /// Explicit local recovery mode; the two job digests bind the deadline.
+    #[serde(default)]
+    pub(crate) retain_job_deadline: bool,
     /// Local source-history lineage only; never part of resume canonical bytes.
     #[serde(default)]
     pub(crate) lineage_id: Option<Uuid>,
@@ -202,7 +321,25 @@ impl RecoveryPlan {
         &self,
         next: &ValidatedGrant,
     ) -> Result<super::resume_condition::ResumeProposal> {
+        let operation = self.bound_operation(next)?;
+        ensure!(
+            !operation || (self.retain_job_deadline && self.lineage_id.is_some()),
+            "bound recovery operation requires an explicit lineage and retained job deadline"
+        );
+        ensure!(
+            !self.retain_job_deadline || next.job().deadline_ms == self.old_job.deadline_ms,
+            "bounded recovery must retain the original job deadline"
+        );
         super::resume_condition::ResumeProposal::build(&self.old_job, &self.checkpoint, next)
+    }
+
+    pub(crate) fn bound_operation(&self, next: &ValidatedGrant) -> Result<bool> {
+        super::recovery_proposal::validate_operation_keys(
+            &self.old_job.idempotency_key,
+            &next.job().idempotency_key,
+            self.local_lineage_id(),
+            self.generation,
+        )
     }
 
     pub(crate) fn local_lineage_id(&self) -> Uuid {
@@ -297,10 +434,14 @@ impl RoundFile {
     /// Same canonical builder for LOCAL agent and relay configuration only.
     pub(crate) fn materialize(&self, profile: LeaseProfile) -> Result<ValidatedGrant> {
         ensure!(
-            (1..=MAX_DATA).contains(&(self.chunk_bytes as usize))
-                && self.job.route == RoutePolicy::RelayOnly,
+            self.job.route.relay_permitted()
+                && (1..=MAX_DATA).contains(&(self.chunk_bytes as usize)),
             "invalid local round route/chunk"
         );
+        self.build_grant(profile)
+    }
+
+    fn build_grant(&self, profile: LeaseProfile) -> Result<ValidatedGrant> {
         let binding = Binding {
             fleet_id: self.job.fleet_id,
             source_device: self.job.source_device,
@@ -337,6 +478,8 @@ pub struct ProvisionedRound {
     pub(crate) recovery: Option<RecoveryPlan>,
     pub(crate) clock: Option<Arc<ApprovedLocalClock>>,
     pub(crate) dynamic: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) directory: Option<Arc<super::directory_apply::DirectoryRoundBinding>>,
 }
 /// Loaded configuration. Holds the DECRYPTED identity store, so it is not
 /// Clone/Debug/Serialize and must stay inside the trusted process.
@@ -348,9 +491,12 @@ pub struct SetupProvision {
     data_routes: bool,
     transfer: Option<Arc<TransferPlan>>,
     history: Option<HistoryConfig>,
+    #[cfg(feature = "fleet-quic")]
+    candidate_exchange: Option<CandidateExchangeConfig>,
 }
 pub(crate) struct TransferPlan {
     window_chunks: u8,
+    cooperative_cancel: bool,
     retained_checkpoint_bytes: Option<u64>,
     linux_anonymous_stage: bool,
     #[cfg(any(windows, target_os = "linux"))]
@@ -361,6 +507,9 @@ pub(crate) struct TransferPlan {
     mcp: bool,
 }
 impl TransferPlan {
+    pub(crate) fn cooperative_cancel(&self) -> bool {
+        self.cooperative_cancel
+    }
     pub(crate) fn retained_checkpoint_bytes(&self) -> Option<u64> {
         self.retained_checkpoint_bytes
     }
@@ -447,6 +596,22 @@ fn protection(file: ProtectionFile) -> Result<Protection> {
 }
 impl SetupProvision {
     pub fn load(path: &Path, expected_device: &str) -> Result<Self> {
+        Self::load_local(path, expected_device, None)
+    }
+
+    /// Explicit target-only CLI provisioning. No static rounds are admitted.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn load_directory_target(path: &Path, expected_device: &str) -> Result<Self> {
+        Self::load_local(path, expected_device, Some(RoleFile::Target))
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn load_directory_source(path: &Path, expected_device: &str) -> Result<Self> {
+        Self::load_local(path, expected_device, Some(RoleFile::Source))
+    }
+
+    fn load_local(path: &Path, expected_device: &str, directory: Option<RoleFile>) -> Result<Self> {
+        let directory_target = directory == Some(RoleFile::Target);
         let raw = read_bounded(path)?;
         let file: File = serde_json::from_slice(&raw).context("invalid setup config")?;
         ensure!(file.version == 2, "unsupported setup config version");
@@ -454,10 +619,44 @@ impl SetupProvision {
             file.device == expected_device,
             "setup config device differs from this agent"
         );
-        ensure!(
-            (1..=MAX_ROUNDS).contains(&file.rounds.len()),
-            "setup config needs 1..=4 rounds"
-        );
+        if let Some(role) = directory {
+            ensure!(
+                file.rounds.is_empty(),
+                "directory {} setup must have no static rounds",
+                if role == RoleFile::Target {
+                    "target"
+                } else {
+                    "source"
+                }
+            );
+            ensure!(
+                file.history.is_none() && file.data_routes && file.lease_authority.is_some(),
+                "directory target requires DATA-only setup provision"
+            );
+            let plan = file
+                .transfer
+                .as_ref()
+                .context("directory target transfer provision missing")?;
+            ensure!(
+                plan.create_parents_below.is_none()
+                    && plan.retained_checkpoint_bytes.is_none()
+                    && plan.source_task_db.is_none()
+                    && match role {
+                        RoleFile::Target => !plan.mcp && plan.host_db.is_some(),
+                        RoleFile::Source =>
+                            plan.mcp
+                                && plan.host_db.is_none()
+                                && !plan.linux_anonymous_stage
+                                && !plan.cooperative_cancel,
+                    },
+                "invalid directory transfer provision"
+            );
+        } else {
+            ensure!(
+                (1..=MAX_ROUNDS).contains(&file.rounds.len()),
+                "setup config needs 1..=4 rounds"
+            );
+        }
         ensure!(
             file.history.is_none() || (!file.data_routes && file.transfer.is_none()),
             "history-only configuration cannot enable DATA routes or transfer"
@@ -513,6 +712,108 @@ impl SetupProvision {
             !file.data_routes || lease_clock.is_some(),
             "DATA routes require explicit local lease authority"
         );
+        #[cfg(feature = "fleet-quic")]
+        let candidate_exchange = if let Some(c) = file.candidate_exchange {
+            use super::{candidate::DirectClaim, job::RoutePolicy};
+            ensure!(
+                directory.is_none()
+                    && file.rounds.len() == 1
+                    && file.history.is_none()
+                    && lease_clock.is_some()
+                    && file.transfer.as_ref().is_none_or(|t| !t.mcp),
+                "candidate exchange requires one static non-MCP DATA round"
+            );
+            let round = &file.rounds[0];
+            let direct = c.direct_quic.is_some();
+            ensure!(
+                !c.allow_relay_fallback || direct,
+                "allowRelayFallback requires directQuic"
+            );
+            ensure!(
+                round.recovery.is_none(),
+                "candidate exchange requires a fresh round"
+            );
+            if direct {
+                ensure!(
+                    cfg!(any(windows, target_os = "linux")),
+                    "stock direct QUIC is unsupported on this platform"
+                );
+                if c.allow_relay_fallback {
+                    ensure!(
+                        file.data_routes
+                            && round.job.route == RoutePolicy::DirectPreferred
+                            && c.local_bind.is_some(),
+                        "allowRelayFallback requires DirectPreferred, localBind, and DATA routes on"
+                    );
+                } else {
+                    ensure!(
+                        !file.data_routes
+                            && round.job.route == RoutePolicy::DirectOnly
+                            && c.local_bind.is_some(),
+                        "directQuic requires DirectOnly, localBind, and DATA routes off"
+                    );
+                }
+                let t = file
+                    .transfer
+                    .as_ref()
+                    .context("directQuic requires a local transfer plan")?;
+                ensure!(
+                    !t.cooperative_cancel
+                        && t.retained_checkpoint_bytes.is_none()
+                        && t.create_parents_below.is_none(),
+                    "directQuic supports only ordinary fresh transfers with existing parents"
+                );
+            } else {
+                ensure!(
+                    file.data_routes,
+                    "candidate exchange requires one static non-MCP DATA round"
+                );
+                ensure!(
+                    round.job.route == RoutePolicy::DirectPreferred,
+                    "candidate exchange requires a fresh DirectPreferred round"
+                );
+            }
+            let lease_end = round
+                .issued_at_ms
+                .checked_add(round.lease_ms)
+                .context("setup lease limits overflow")?;
+            ensure!(
+                c.issued_at_ms >= round.issued_at_ms
+                    && c.expires_at_ms <= lease_end
+                    && c.expires_at_ms <= round.job.deadline_ms,
+                "candidate window is outside the configured grant"
+            );
+            let claim =
+                DirectClaim::new(c.server, c.observed_peer, c.issued_at_ms, c.expires_at_ms)?;
+            claim.live_window()?;
+            let local = match (c.observed_local, c.local_bind) {
+                (Some(observed), None) => {
+                    DirectClaim::new(c.server, observed, c.issued_at_ms, c.expires_at_ms)?
+                        .live_window()?;
+                    CandidateLocalObservation::Configured(observed)
+                }
+                (None, Some(bind)) => {
+                    ensure!(
+                        bind.is_ipv4() && super::route_strategy::unicast(bind.ip()),
+                        "candidate localBind must be a concrete IPv4 address"
+                    );
+                    CandidateLocalObservation::Stun(bind)
+                }
+                _ => anyhow::bail!(
+                    "candidate exchange needs exactly one of observedLocal and localBind"
+                ),
+            };
+            Some(CandidateExchangeConfig {
+                round: round.id,
+                peer: file.peer.device.clone(),
+                claim,
+                local,
+                direct: c.direct_quic.map(DirectQuicConfig::load).transpose()?,
+                allow_relay_fallback: c.allow_relay_fallback,
+            })
+        } else {
+            None
+        };
         let history = match file.history {
             None => None,
             Some(history) => {
@@ -570,17 +871,29 @@ impl SetupProvision {
             }
         };
 
+        #[cfg(not(feature = "fleet-quic"))]
+        let direct_quic = false;
+        #[cfg(feature = "fleet-quic")]
+        let direct_quic = candidate_exchange
+            .as_ref()
+            .is_some_and(|c| c.direct.is_some());
         let transfer = match file.transfer {
             None => None,
             Some(t) => {
                 ensure!(
-                    file.data_routes && lease_clock.is_some(),
+                    (file.data_routes || direct_quic) && lease_clock.is_some(),
                     "transfer requires DATA routes and local lease authority"
                 );
                 ensure!(
                     (1..=8).contains(&t.window_chunks),
                     "invalid transfer window"
                 );
+                if t.cooperative_cancel {
+                    ensure!(
+                        t.mcp || file.rounds.iter().all(|r| r.role != RoleFile::Source),
+                        "cooperative source cancellation requires the local MCP task owner"
+                    );
+                }
                 if let Some(db) = &t.host_db {
                     ensure!(
                         db.is_absolute() && !db.as_os_str().is_empty(),
@@ -617,7 +930,8 @@ impl SetupProvision {
                             && file.rounds.iter().any(|r| r.role == RoleFile::Source)),
                     "source task database requires MCP or source recovery and a source round"
                 );
-                let has_target = file.rounds.iter().any(|r| r.role == RoleFile::Target);
+                let has_target =
+                    directory_target || file.rounds.iter().any(|r| r.role == RoleFile::Target);
                 if let Some(interval) = t.retained_checkpoint_bytes {
                     ensure!(
                         has_target
@@ -668,11 +982,12 @@ impl SetupProvision {
                     !has_target
                         || t.linux_anonymous_stage
                         || t.retained_checkpoint_bytes.is_some()
-                        || file
-                            .rounds
-                            .iter()
-                            .filter(|r| r.role == RoleFile::Target)
-                            .all(|r| r.recovery.is_some()),
+                        || (!directory_target
+                            && file
+                                .rounds
+                                .iter()
+                                .filter(|r| r.role == RoleFile::Target)
+                                .all(|r| r.recovery.is_some())),
                     "Linux target requires explicit linuxAnonymousStage approval"
                 );
                 if let Some(root) = &t.create_parents_below {
@@ -689,6 +1004,7 @@ impl SetupProvision {
                 }
                 Some(Arc::new(TransferPlan {
                     window_chunks: t.window_chunks,
+                    cooperative_cancel: t.cooperative_cancel,
                     retained_checkpoint_bytes: t.retained_checkpoint_bytes,
                     linux_anonymous_stage: t.linux_anonymous_stage,
                     #[cfg(any(windows, target_os = "linux"))]
@@ -720,7 +1036,7 @@ impl SetupProvision {
                 "invalid setup chunk size"
             );
             ensure!(
-                round.job.route == RoutePolicy::RelayOnly,
+                round.job.route.relay_permitted() || direct_quic,
                 "setup requires relay-only"
             );
             ensure!(round.job.fleet_id == file.fleet, "setup job fleet mismatch");
@@ -750,7 +1066,11 @@ impl SetupProvision {
                     Path::new(&round.job.destination_path),
                 )?;
             }
-            let proposal = round.materialize(profile)?;
+            let proposal = if direct_quic {
+                round.build_grant(profile)?
+            } else {
+                round.materialize(profile)?
+            };
             if let Some(recovery) = &round.recovery {
                 let plan = transfer
                     .as_ref()
@@ -773,6 +1093,17 @@ impl SetupProvision {
                     anyhow::bail!("MCP recovery is unsupported on this platform");
                 }
                 recovery.validate(round.role, &proposal)?;
+                if round.role == RoleFile::Source && recovery.bound_operation(&proposal)? {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    ensure!(
+                        plan.source_task_db.is_some(),
+                        "bound recovery operation requires an explicit source task database"
+                    );
+                    #[cfg(not(any(windows, target_os = "linux")))]
+                    anyhow::bail!(
+                        "bound recovery operations are unsupported on this source platform"
+                    );
+                }
             }
             if let Some(clock) = &lease_clock {
                 clock.validate_grant(&proposal)?;
@@ -784,6 +1115,8 @@ impl SetupProvision {
                 recovery: round.recovery,
                 clock: lease_clock.clone(),
                 dynamic: false,
+                #[cfg(any(windows, target_os = "linux"))]
+                directory: None,
             });
         }
         let peer = ConfiguredSetupPeer {
@@ -807,10 +1140,19 @@ impl SetupProvision {
             data_routes: file.data_routes,
             transfer,
             history,
+            #[cfg(feature = "fleet-quic")]
+            candidate_exchange,
         })
     }
     pub(crate) fn validate_route_origin(&self, relay: &str) -> Result<()> {
-        if !self.data_routes {
+        let check = self.data_routes;
+        #[cfg(feature = "fleet-quic")]
+        let check = check
+            || self
+                .candidate_exchange
+                .as_ref()
+                .is_some_and(|c| c.direct.is_some());
+        if !check {
             return Ok(());
         }
         let actual = crate::transport::relay_url(relay)?;
@@ -829,6 +1171,98 @@ impl SetupProvision {
     }
     pub(crate) fn data_routes_requested(&self) -> bool {
         self.data_routes
+    }
+    #[cfg(feature = "fleet-quic")]
+    pub(crate) fn candidate_exchange(&self) -> Option<&CandidateExchangeConfig> {
+        self.candidate_exchange.as_ref()
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn validate_directory_source(
+        &self,
+        fleet: Uuid,
+        device: &str,
+        target: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.store.issuance_scope() == (fleet, device)
+                && self.peer.device == target
+                && self.peer.profile == LeaseProfile::SingleOwner,
+            "directory source provision differs from confirmed identity/peer/profile"
+        );
+        self.validate_directory_source_tasks()
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn validate_directory_source_tasks(&self) -> Result<()> {
+        let plan = self
+            .transfer()
+            .context("directory source transfer provision missing")?;
+        ensure!(
+            self.data_routes
+                && self.lease_clock.is_some()
+                && self.peer.profile == LeaseProfile::SingleOwner
+                && self.history.is_none()
+                && plan.mcp()
+                && plan.host_db().is_none()
+                && plan.source_task_db().is_none()
+                && plan.create_parents_below().is_none()
+                && plan.retained_checkpoint_bytes().is_none()
+                && !plan.linux_anonymous_stage()
+                && !plan.cooperative_cancel()
+                && self.rounds.initial()?.is_empty(),
+            "directory source requires a dedicated fresh DATA provision"
+        );
+        Ok(())
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn validate_directory_target(
+        &self,
+        fleet: Uuid,
+        device: &str,
+        source: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.store.issuance_scope() == (fleet, device)
+                && self.peer.device == source
+                && self.peer.profile == LeaseProfile::SingleOwner,
+            "directory target provision differs from confirmed identity/peer/profile"
+        );
+        ensure!(
+            self.data_routes && self.lease_clock.is_some() && self.history.is_none(),
+            "directory target requires DATA-only setup provision"
+        );
+        let plan = self
+            .transfer()
+            .context("directory target transfer provision missing")?;
+        ensure!(
+            !plan.mcp()
+                && plan.host_db().is_some()
+                && plan.source_task_db().is_none()
+                && plan.create_parents_below().is_none()
+                && plan.retained_checkpoint_bytes().is_none(),
+            "directory target requires existing parents and a fresh local host database"
+        );
+        #[cfg(target_os = "linux")]
+        ensure!(
+            plan.linux_anonymous_stage(),
+            "directory target requires Linux fresh anonymous stage"
+        );
+        Ok(())
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn precheck_directory_offer(
+        &self,
+        runtime: &crate::runtime::Runtime,
+        grant: &ValidatedGrant,
+        offer: &super::setup::SetupOffer,
+    ) -> Result<()> {
+        let peer = super::setup::SetupPeer {
+            device: &self.peer.device,
+            expected_fingerprint: &self.peer.fingerprint,
+            endpoint_slot: self.peer.slot,
+            profile: self.peer.profile,
+        };
+        runtime.precheck_directory_offer(&self.store, grant, peer, offer)
     }
     pub(crate) fn transfer(&self) -> Option<&TransferPlan> {
         self.transfer.as_deref()
@@ -901,6 +1335,8 @@ impl SetupProvision {
                 recovery: None,
                 clock: None,
                 dynamic: false,
+                #[cfg(any(windows, target_os = "linux"))]
+                directory: None,
             }],
         )?;
         Ok(Arc::new(Self {
@@ -910,6 +1346,8 @@ impl SetupProvision {
             lease_clock: None,
             data_routes: false,
             transfer: None,
+            #[cfg(feature = "fleet-quic")]
+            candidate_exchange: None,
             history: Some(HistoryConfig {
                 mcp: true,
                 round_id,
@@ -1010,12 +1448,17 @@ impl SetupProvision {
             RoleFile::Source => super::protocol::Direction::SourceToTarget,
             RoleFile::Target => super::protocol::Direction::TargetToSource,
         };
-        runtime.authenticate_fleet_setup(
+        let mut owner = runtime.authenticate_fleet_setup(
             prepared,
             self.rounds.local(&round)?,
             role,
             clock.anchor()?,
-        )
+        )?;
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(directory) = &round.directory {
+            owner.attach_directory(runtime, directory.clone())?;
+        }
+        Ok(owner)
     }
 
     /// Materialize only the original file rounds for connection startup. Native

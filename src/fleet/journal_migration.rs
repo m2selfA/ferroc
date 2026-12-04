@@ -412,6 +412,7 @@ impl Journal<'_> {
             intent: None,
             receipt: None,
             absence_release: None,
+            disposal: None,
             data_seal: None,
             intent_binding: None,
             target_observation: None,
@@ -443,7 +444,7 @@ impl Journal<'_> {
         new.validate()?;
         ensure!(
             tx.execute(
-                "UPDATE ferroc_fleet_meta SET version=13 WHERE version IN(12,13)",
+                "UPDATE ferroc_fleet_meta SET version=CASE WHEN version=14 THEN 14 ELSE 13 END WHERE version IN(12,13,14)",
                 []
             )? == 1,
             "migration schema requires12/13"

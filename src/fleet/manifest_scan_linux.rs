@@ -278,10 +278,6 @@ impl<F: FnMut(Event<'_>) -> Result<()>> LinuxScan<'_, F> {
             let is_directory = descriptor.metadata()?.is_dir();
             let id = object_id(&descriptor, is_directory)?;
             if is_directory {
-                self.entries.push(ManifestEntry {
-                    path: child.clone(),
-                    kind: EntryKind::Directory,
-                });
                 self.anchors.push(Anchor {
                     path: child_path.clone(),
                     file: descriptor,
@@ -316,6 +312,12 @@ impl<F: FnMut(Event<'_>) -> Result<()>> LinuxScan<'_, F> {
             initial == final_names && stamp(&directory.metadata()?)? == before,
             "scan directory changed"
         );
+        if !relative.is_empty() {
+            self.entries.push(ManifestEntry {
+                path: relative.into(),
+                kind: super::observed_directory(self.limits, before.1)?,
+            });
+        }
         Ok(())
     }
     fn hash(&mut self, parent: &File, descriptor: &File, path: &Path) -> Result<EntryKind> {

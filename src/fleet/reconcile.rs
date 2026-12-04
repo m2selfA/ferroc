@@ -126,7 +126,7 @@ impl AbsenceRelease {
         Ok(())
     }
 }
-fn observe(
+pub(super) fn observe(
     s: &Snapshot,
     fence: &FenceDomain,
     p: &Policy,

@@ -36,19 +36,105 @@ type Input = SplitStream<Socket>;
 /// fn no_restore(s:ferroc::fleet::journal::Snapshot){let _=ferroc::fleet::relay_io::FleetLink::from(s);}
 /// ```
 pub struct FleetLink {
-    tx: Output,
-    rx: Input,
+    tx: RecordOutput,
+    rx: RecordInput,
     route: Route,
     role: Direction,
     until: tokio::time::Instant,
     /// Kept for the renewal presentation call: the relay adopts a successor only
     /// when BOTH roles present it over HTTP, and a peer must not advance its own
     /// route before that happened.
-    net: Network,
-    origin: String,
-    device_token: String,
+    carrier: Carrier,
 }
+
+enum Carrier {
+    Relay {
+        net: Network,
+        origin: String,
+        device_token: String,
+    },
+    #[cfg(feature = "fleet-quic")]
+    Quic {
+        _endpoint: quinn::Endpoint,
+        _connection: quinn::Connection,
+        grant_digest: [u8; 32],
+    },
+}
+
+enum RecordOutput {
+    Ws(Output),
+    #[cfg(feature = "fleet-quic")]
+    Quic(quinn::SendStream),
+}
+
+enum RecordInput {
+    Ws(Input),
+    #[cfg(feature = "fleet-quic")]
+    Quic(super::quic_probe::QuicFrameReader),
+}
+
 impl FleetLink {
+    #[cfg(all(test, feature = "fleet-quic", any(windows, target_os = "linux")))]
+    pub(super) fn test_quic_connection(&self) -> quinn::Connection {
+        match &self.carrier {
+            Carrier::Quic { _connection, .. } => _connection.clone(),
+            Carrier::Relay { .. } => panic!("expected QUIC test carrier"),
+        }
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn direct(bind: super::quic_probe::AuthenticatedDirect) -> Self {
+        let bind = bind.into_parts();
+        Self {
+            tx: RecordOutput::Quic(bind.tx),
+            rx: RecordInput::Quic(super::quic_probe::QuicFrameReader::new(bind.rx)),
+            route: Route::from_grant(&bind.grant),
+            role: bind.role,
+            until: bind.until,
+            carrier: Carrier::Quic {
+                _endpoint: bind.endpoint,
+                _connection: bind.connection,
+                grant_digest: bind.grant.digest(),
+            },
+        }
+    }
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn require_direct_admission(
+        &self,
+        grant: &ValidatedGrant,
+        role: Direction,
+    ) -> Result<()> {
+        ensure!(
+            matches!(&self.carrier, Carrier::Quic { .. }) && self.role == role,
+            "QUIC admission requires an authenticated direct link for this role"
+        );
+        ensure!(
+            tokio::time::Instant::now() < self.until,
+            "QUIC DATA deadline expired"
+        );
+        self.check_direct_owner(grant, false)
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    fn check_direct_owner(&self, current: &ValidatedGrant, resumed: bool) -> Result<()> {
+        if let Carrier::Quic { grant_digest, .. } = &self.carrier {
+            ensure!(
+                current.digest() == *grant_digest
+                    && current.lease_profile() == super::job::LeaseProfile::SingleOwner,
+                "QUIC DATA active lease mismatch"
+            );
+            ensure!(!resumed, "QUIC DATA does not support restart recovery");
+        }
+        Ok(())
+    }
+    #[cfg(feature = "fleet-quic")]
+    fn reject_direct_renewal(&self) -> Result<()> {
+        ensure!(
+            !matches!(&self.carrier, Carrier::Quic { .. }),
+            "QUIC DATA does not support lease renewal"
+        );
+        Ok(())
+    }
     pub async fn connect(
         net: &Network,
         origin: &str,
@@ -62,11 +148,36 @@ impl FleetLink {
             !budget.is_zero() && budget <= Duration::from_secs(300),
             "invalid fleet IO budget"
         );
+        Self::connect_until(
+            net,
+            origin,
+            device_token,
+            join_secret,
+            g,
+            role,
+            tokio::time::Instant::now() + budget,
+        )
+        .await
+    }
+
+    pub(super) async fn connect_until(
+        net: &Network,
+        origin: &str,
+        device_token: &str,
+        join_secret: &str,
+        g: &ValidatedGrant,
+        role: Direction,
+        until: tokio::time::Instant,
+    ) -> Result<Self> {
         ensure!(
-            g.job().route == super::job::RoutePolicy::RelayOnly,
-            "initial fleet link requires relay-only job"
+            g.job().route.relay_permitted(),
+            "initial fleet link requires a relay-capable job"
         );
-        let until = tokio::time::Instant::now() + budget;
+        let now = tokio::time::Instant::now();
+        ensure!(
+            now < until && until.duration_since(now) <= Duration::from_secs(300),
+            "invalid or expired fleet IO deadline"
+        );
         let mut url = crate::transport::relay_url(origin)?;
         ensure!(
             url.path() == "/" && url.query().is_none(),
@@ -88,16 +199,22 @@ impl FleetLink {
         .await
         .context("fleet connect deadline")??
         .context("fleet authentication rejected")?;
+        ensure!(
+            tokio::time::Instant::now() < until,
+            "fleet connect deadline expired"
+        );
         let (tx, rx) = ws.split();
         Ok(Self {
-            tx,
-            rx,
+            tx: RecordOutput::Ws(tx),
+            rx: RecordInput::Ws(rx),
             route: Route::from_grant(g),
             role,
             until,
-            net: net.clone(),
-            origin: origin.to_owned(),
-            device_token: device_token.to_owned(),
+            carrier: Carrier::Relay {
+                net: net.clone(),
+                origin: origin.to_owned(),
+                device_token: device_token.to_owned(),
+            },
         })
     }
     pub(super) async fn receive(&mut self) -> Result<Vec<u8>> {
@@ -106,6 +223,8 @@ impl FleetLink {
     /// Move this link to the explicitly approved successor binding. Local only:
     /// it does not authenticate the renewal or prove the peer agreed.
     pub fn advance(&mut self, next: &ValidatedGrant) -> Result<()> {
+        #[cfg(feature = "fleet-quic")]
+        self.reject_direct_renewal()?;
         self.route.advance(next)
     }
     /// Present this role's acceptance of the successor to the relay, and report
@@ -113,8 +232,17 @@ impl FleetLink {
     /// a sealed commit), so adoption happens on the second presentation; a peer
     /// that advances its own route before that sends frames the relay rejects.
     pub async fn present_renewal(&self, next: &ValidatedGrant) -> Result<bool> {
+        #[cfg_attr(not(feature = "fleet-quic"), allow(irrefutable_let_patterns))]
+        let Carrier::Relay {
+            net,
+            origin,
+            device_token,
+        } = &self.carrier
+        else {
+            anyhow::bail!("QUIC route does not support relay renewal");
+        };
         let current = self.route.binding.clone();
-        let mut url = crate::transport::relay_url(&self.origin)?;
+        let mut url = crate::transport::relay_url(origin)?;
         url.set_path("/fleet/renew");
         let body = serde_json::json!({
             "currentAuthorizationId": current.authorization_id,
@@ -122,11 +250,10 @@ impl FleetLink {
             "nextAuthorizationId": next.grant().binding.authorization_id,
             "nextKeyEpoch": next.grant().binding.key_epoch,
         });
-        let response = self
-            .net
+        let response = net
             .client(Some(Duration::from_secs(10)))?
             .post(url)
-            .header("authorization", format!("Bearer {}", self.device_token))
+            .header("authorization", format!("Bearer {device_token}"))
             .json(&body)
             .send()
             .await
@@ -185,6 +312,9 @@ fn socket_failure(
 #[cfg(test)]
 #[path = "relay_io_error_tests.rs"]
 mod error_tests;
+#[cfg(test)]
+#[path = "cooperative_data_gate.rs"]
+pub(crate) mod test_data_gate;
 
 fn peer(role: Direction) -> Direction {
     if role == Direction::SourceToTarget {
@@ -194,11 +324,24 @@ fn peer(role: Direction) -> Direction {
     }
 }
 async fn receive(
-    rx: &mut Input,
+    rx: &mut RecordInput,
     route: &Route,
     role: Direction,
     until: tokio::time::Instant,
 ) -> Result<Vec<u8>> {
+    #[cfg(not(feature = "fleet-quic"))]
+    let RecordInput::Ws(rx) = rx;
+    #[cfg(feature = "fleet-quic")]
+    let rx = match rx {
+        RecordInput::Ws(rx) => rx,
+        RecordInput::Quic(rx) => {
+            let frame = tokio::time::timeout_at(until, rx.receive())
+                .await
+                .context("fleet QUIC receive deadline")??;
+            route.validate(&frame, peer(role))?;
+            return Ok(frame);
+        }
+    };
     loop {
         let msg = tokio::time::timeout_at(until, rx.next())
             .await
@@ -216,15 +359,27 @@ async fn receive(
         }
     }
 }
-async fn send(tx: &mut Output, frame: Vec<u8>, until: tokio::time::Instant) -> Result<()> {
+async fn send(tx: &mut RecordOutput, frame: Vec<u8>, until: tokio::time::Instant) -> Result<()> {
     let end = until.min(tokio::time::Instant::now() + Duration::from_secs(5));
-    tokio::time::timeout_at(end, tx.send(Message::Binary(frame.into())))
+    match tx {
+        RecordOutput::Ws(tx) => {
+            tokio::time::timeout_at(end, tx.send(Message::Binary(frame.into())))
+                .await
+                .context("fleet send deadline; effects may exist")?
+                .map_err(|error| socket_failure("send", &error))
+        }
+        #[cfg(feature = "fleet-quic")]
+        RecordOutput::Quic(tx) => tokio::time::timeout_at(end, async {
+            tx.write_all(&(frame.len() as u32).to_be_bytes()).await?;
+            tx.write_all(&frame).await
+        })
         .await
-        .context("fleet send deadline; effects may exist")?
-        .map_err(|error| socket_failure("send", &error))
+        .context("fleet QUIC send deadline; effects may exist")?
+        .map_err(|_| anyhow::anyhow!("fleet QUIC send failed; effects may exist")),
+    }
 }
 fn controls<'a>(
-    rx: &'a mut Input,
+    rx: &'a mut RecordInput,
     route: &'a Route,
     role: Direction,
     until: tokio::time::Instant,
@@ -300,7 +455,21 @@ async fn finish_source(
     loop {
         if let Some(observation) = pending.peer_observation() {
             let result = observation.clone();
-            let _ = tokio::time::timeout(Duration::from_secs(1), link.tx.close()).await;
+            match &mut link.tx {
+                RecordOutput::Ws(tx) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), tx.close()).await;
+                }
+                #[cfg(feature = "fleet-quic")]
+                RecordOutput::Quic(tx) => {
+                    let _ = tx.finish();
+                    let _ = tokio::time::timeout_at(
+                        link.until
+                            .min(tokio::time::Instant::now() + Duration::from_secs(1)),
+                        tx.stopped(),
+                    )
+                    .await;
+                }
+            }
             return Ok(result);
         }
         let frame = match link.receive().await {
@@ -315,6 +484,106 @@ async fn finish_source(
         }
     }
 }
+/// Explicit cooperative stop. Default run_source and MCP cancellation keep
+/// their original behavior. FINISH, once selected, is never retracted.
+#[derive(Clone, Debug)]
+pub enum SourceStopOutcome {
+    Completed(PeerCommitObservation),
+    PeerReportedStoppedRetained(super::peer_stop::PeerStopObservation),
+}
+pub async fn stop_source(
+    window: SourceWindow<'_>,
+    mut link: FleetLink,
+) -> Result<super::peer_stop::PeerStopObservation> {
+    ensure!(
+        link.role == Direction::SourceToTarget,
+        "stop link role mismatch"
+    );
+    #[cfg(feature = "fleet-quic")]
+    link.check_direct_owner(
+        window.current_grant(),
+        window.resumed_prefix_bytes().is_some(),
+    )?;
+    let mut waiting = window.stop(super::control::CancelReason::Operator)?;
+    let until = link
+        .until
+        .min(tokio::time::Instant::now() + Duration::from_secs(5));
+    let frame = waiting.cancel_record().to_vec();
+    link.route.validate(&frame, link.role)?;
+    let mut observed = None;
+    sending_with_controls(
+        send(&mut link.tx, frame, until),
+        controls(&mut link.rx, &link.route, link.role, until),
+        |input| {
+            if let Some(o) = waiting.observe(&input)? {
+                observed = Some(o);
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    loop {
+        if let Some(o) = observed {
+            return Ok(o);
+        }
+        let input = receive(&mut link.rx, &link.route, link.role, until).await?;
+        observed = waiting.observe(&input)?;
+    }
+}
+pub async fn run_source_with_stop(
+    mut window: SourceWindow<'_>,
+    mut link: FleetLink,
+    cancel: &super::sync_exec::CancelToken,
+) -> Result<SourceStopOutcome> {
+    ensure!(
+        link.role == Direction::SourceToTarget,
+        "source link role mismatch"
+    );
+    #[cfg(feature = "fleet-quic")]
+    link.check_direct_owner(
+        window.current_grant(),
+        window.resumed_prefix_bytes().is_some(),
+    )?;
+    loop {
+        if cancel.is_cancelled() {
+            return Box::pin(stop_source(window, link))
+                .await
+                .map(SourceStopOutcome::PeerReportedStoppedRetained);
+        }
+        let data = match window.next_record()? {
+            WindowRecord::Data { ciphertext, .. } => Some(ciphertext.to_vec()),
+            WindowRecord::Exhausted => {
+                if window.pending_records() == 0 {
+                    break;
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(frame) = data {
+            // Finish polling the SAME admitted send; don't restart or abandon
+            // a partially written DATA record to race cancellation.
+            send_source(&mut window, &mut link, frame).await?;
+        } else {
+            let input =
+                tokio::select! {_ = cancel.wait()=>None, frame=link.receive()=>Some(frame?)};
+            match input {
+                Some(f) => {
+                    window.observe_control(&f)?;
+                }
+                None => {
+                    return Box::pin(stop_source(window, link))
+                        .await
+                        .map(SourceStopOutcome::PeerReportedStoppedRetained);
+                }
+            }
+        }
+    }
+    Box::pin(finish_source(window.finish()?, link))
+        .await
+        .map(SourceStopOutcome::Completed)
+}
+
 /// Material for one binding rotation. The boundary itself is agreed by the
 /// handshake; this only carries the successor both hosts already hold.
 ///
@@ -383,10 +652,17 @@ pub async fn run_source_with_renewal<P: RenewalProvider>(
         link.role == Direction::SourceToTarget,
         "source link role mismatch"
     );
+    #[cfg(feature = "fleet-quic")]
+    link.check_direct_owner(
+        window.current_grant(),
+        window.resumed_prefix_bytes().is_some(),
+    )?;
     loop {
         if window.at_renewal_boundary()
             && let Some(next) = renewal.rotate_source(window.bytes_encoded())
         {
+            #[cfg(feature = "fleet-quic")]
+            link.reject_direct_renewal()?;
             // Boxed: this sequence holds several per-step states and this
             // pump is nested inside a driver future; without boxing the
             // composed state overflows a default 2 MiB test thread stack.
@@ -417,7 +693,7 @@ pub async fn run_source_with_renewal<P: RenewalProvider>(
             "prefixBytes":prefix,"bytesEncoded":window.bytes_encoded()})
         );
     }
-    finish_source(window.finish()?, link).await
+    Box::pin(finish_source(window.finish()?, link)).await
 }
 /// One full rotation on the source side: offer → accept → commit → present →
 /// advance → wait for the target's confirmation.
@@ -502,7 +778,18 @@ pub async fn run_target_with_renewal<P: RenewalProvider>(
     link: FleetLink,
     renewal: &mut P,
 ) -> Result<super::control::Receipt> {
-    run_target_inner(receiver, link, renewal, None, async |_| Ok(())).await
+    // Bound the enclosing driver/test stack; this future owns the live receiver
+    // and keeps the settlement state across its final asynchronous ACK.
+    Box::pin(run_target_inner(
+        receiver,
+        link,
+        renewal,
+        None,
+        async |_| Ok(()),
+        false,
+    ))
+    .await?
+    .receipt()
 }
 /// Explicit stock target opt-in: actual same-gate sync/readback checkpoints.
 /// Ordinary pump calls keep their original behavior. No counts become coverage.
@@ -513,7 +800,16 @@ pub(crate) async fn run_resumed_target_with_checkpoints(
     interval: u64,
 ) -> Result<super::control::Receipt> {
     let mut none = NoRenewal;
-    run_target_inner(receiver, link, &mut none, Some(interval), async |_| Ok(())).await
+    Box::pin(run_target_inner(
+        receiver,
+        link,
+        &mut none,
+        Some(interval),
+        async |_| Ok(()),
+        false,
+    ))
+    .await?
+    .receipt()
 }
 #[cfg(any(windows, target_os = "linux"))]
 fn log_checkpoint(
@@ -540,8 +836,86 @@ pub(super) async fn run_target_after_settle(
     after_settle: impl for<'a> AsyncFnOnce(&'a mut FleetLink) -> Result<()>,
 ) -> Result<super::control::Receipt> {
     let mut none = NoRenewal;
-    run_target_inner(receiver, link, &mut none, None, after_settle).await
+    Box::pin(run_target_inner(
+        receiver,
+        link,
+        &mut none,
+        None,
+        after_settle,
+        false,
+    ))
+    .await?
+    .receipt()
 }
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Debug)]
+pub enum TargetStopOutcome {
+    Completed(super::control::Receipt),
+    /// Local File/Operation ended; transport write is not source consumption.
+    StoppedLocally {
+        bytes_received: u64,
+    },
+}
+#[cfg(any(windows, target_os = "linux"))]
+impl TargetStopOutcome {
+    fn receipt(self) -> Result<super::control::Receipt> {
+        match self {
+            Self::Completed(r) => Ok(r),
+            Self::StoppedLocally { .. } => anyhow::bail!("target stopped; no receipt"),
+        }
+    }
+}
+/// Explicit remote stop opt-in. It never authorizes stage disposal or debt relief.
+#[cfg(any(windows, target_os = "linux"))]
+pub async fn run_target_with_stop(
+    receiver: super::host::receiver::HostReceiver<'_, '_>,
+    link: FleetLink,
+) -> Result<TargetStopOutcome> {
+    let mut none = NoRenewal;
+    Box::pin(run_target_inner(
+        receiver,
+        link,
+        &mut none,
+        None,
+        async |_| Ok(()),
+        true,
+    ))
+    .await
+}
+
+/// Explicit retained checkpoint cadence with cooperative stop. Mode comes
+/// only from the admitted live receiver; existing checkpoint checks stay intact.
+#[cfg(any(windows, target_os = "linux"))]
+pub async fn run_target_with_stop_and_checkpoints(
+    receiver: super::host::receiver::HostReceiver<'_, '_>,
+    link: FleetLink,
+    interval: u64,
+) -> Result<TargetStopOutcome> {
+    let mut none = NoRenewal;
+    Box::pin(run_target_inner(
+        receiver,
+        link,
+        &mut none,
+        Some(interval),
+        async |_| Ok(()),
+        true,
+    ))
+    .await
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(super) async fn run_stop_target_after_settle(
+    receiver: super::host::receiver::HostReceiver<'_, '_>,
+    link: FleetLink,
+    after: impl for<'a> AsyncFnOnce(&'a mut FleetLink) -> Result<()>,
+) -> Result<TargetStopOutcome> {
+    let mut none = NoRenewal;
+    Box::pin(run_target_inner(
+        receiver, link, &mut none, None, after, true,
+    ))
+    .await
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 async fn run_target_inner<P: RenewalProvider>(
     mut receiver: super::host::receiver::HostReceiver<'_, '_>,
@@ -549,7 +923,8 @@ async fn run_target_inner<P: RenewalProvider>(
     renewal: &mut P,
     checkpoint_interval: Option<u64>,
     after_settle: impl for<'a> AsyncFnOnce(&'a mut FleetLink) -> Result<()>,
-) -> Result<super::control::Receipt> {
+    allow_stop: bool,
+) -> Result<TargetStopOutcome> {
     ensure!(
         link.role == Direction::TargetToSource,
         "target link role mismatch"
@@ -557,6 +932,8 @@ async fn run_target_inner<P: RenewalProvider>(
     // Derive mode only from the admitted live owner, including Some(0).
     // No peer/caller flag can turn a fresh receiver into recovery.
     let resumed = receiver.resumed_prefix().is_some();
+    #[cfg(feature = "fleet-quic")]
+    link.check_direct_owner(receiver.current_grant(), resumed)?;
     if let Some(interval) = checkpoint_interval {
         ensure!(
             (65536..=1u64 << 30).contains(&interval),
@@ -593,6 +970,13 @@ async fn run_target_inner<P: RenewalProvider>(
         match kind {
             Kind::Data => {
                 receiver.write_record(&frame)?;
+                #[cfg(test)]
+                test_data_gate::after_write(
+                    receiver.snapshot().job().digest()?,
+                    receiver.observed_coverage(),
+                    link.until,
+                )
+                .await?;
                 let ack = if resumed {
                     receiver.resume_ack_record()?
                 } else {
@@ -602,6 +986,8 @@ async fn run_target_inner<P: RenewalProvider>(
                 link.send(ack).await?;
             }
             Kind::RenewOffer => {
+                #[cfg(feature = "fleet-quic")]
+                link.reject_direct_renewal()?;
                 let (offer, accept) = receiver.accept_renewal(&frame)?;
                 let next = renewal
                     .accept_offer(&offer)
@@ -617,6 +1003,14 @@ async fn run_target_inner<P: RenewalProvider>(
                 // nested inside a driver future, and the composed state would
                 // otherwise overflow a default 2 MiB test thread stack.
                 Box::pin(target_renewal(&mut receiver, &mut link, &frame, next)).await?;
+            }
+            Kind::Cancel if allow_stop => {
+                let stopped = receiver.stop_on_cancel(&frame)?;
+                let bytes_received = stopped.bytes_received();
+                link.send(stopped.status_record().to_vec()).await.context(
+                    "target stopped locally with retained debt; source observation unknown",
+                )?;
+                return Ok(TargetStopOutcome::StoppedLocally { bytes_received });
             }
             Kind::Finish => {
                 let done = receiver
@@ -634,7 +1028,7 @@ async fn run_target_inner<P: RenewalProvider>(
                 // Peer close lets the source consume it. A timeout/EOF is NOT peer proof.
                 let _ = tokio::time::timeout(Duration::from_secs(2), link.receive()).await;
                 drop(done);
-                return Ok(receipt);
+                return Ok(TargetStopOutcome::Completed(receipt));
             }
             _ => anyhow::bail!("target pump expects DATA/FINISH; no implicit cleanup/recovery"),
         }

@@ -239,6 +239,8 @@ impl<'r> FleetHost<'r> {
                 &condition,
             ))),
             snapshot,
+            #[cfg(any(windows, target_os = "linux"))]
+            required_mtime: None,
             faulted: false,
             published: false,
             flow_window: None,

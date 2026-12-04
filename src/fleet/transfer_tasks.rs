@@ -3,8 +3,14 @@
 //! entrypoint. The caller supplies a locally approved grant and the real worker.
 //! Success accepts only an authenticated peer observation for that exact job;
 //! it remains a peer statement, never proof of remote private IO.
+#[path = "directory_task_scope.rs"]
+mod directory;
+pub(crate) use directory::DirectoryTaskScope;
+
 use super::{
     job::{LeaseProfile, ValidatedGrant},
+    peer_stop::PeerStopObservation,
+    relay_io::SourceStopOutcome,
     source::PeerCommitObservation,
     sync_exec::CancelToken,
 };
@@ -71,6 +77,10 @@ pub struct TaskSnapshot {
     pub peer_reported_coverage_bytes: Option<u64>,
     pub peer_reported_committed_bytes: Option<u64>,
     pub peer_observation: Option<PeerCommitObservation>,
+    /// Current Runtime only. Retained-stop assertion, never historical receipt
+    /// or proof of remote cleanup. Omitted when not actually authenticated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_stop_observation: Option<PeerStopObservation>,
     pub failure: Option<TaskFailure>,
     /// False for local interruption, failure AND receipt acceptance: this
     /// registry does not perform or attest remote cleanup.
@@ -82,14 +92,17 @@ pub struct TaskSnapshot {
     pub source_history: Option<super::source_task_journal::SourceTaskHistory>,
 }
 struct Entry {
+    directory: Option<Uuid>,
     job_digest: [u8; 32],
     snapshot: Mutex<TaskSnapshot>,
     cancel: CancelToken,
+    hard_stop: CancelToken,
     done: AtomicBool,
 }
 struct State {
     closed: bool,
     entries: BTreeMap<Uuid, Arc<Entry>>,
+    directories: BTreeMap<Uuid, directory::DirectoryParent>,
 }
 struct Inner {
     capacity: usize,
@@ -112,6 +125,7 @@ impl TransferTasks {
                 state: Mutex::new(State {
                     closed: false,
                     entries: BTreeMap::new(),
+                    directories: BTreeMap::new(),
                 }),
                 active: AtomicUsize::new(0),
                 drained: Notify::new(),
@@ -134,8 +148,13 @@ impl TransferTasks {
             .lock()
             .map_err(|_| anyhow::anyhow!("fleet task table poisoned"))?;
         ensure!(!state.closed, "fleet tasks stopped");
+        let ordinary = state
+            .entries
+            .values()
+            .filter(|e| e.directory.is_none())
+            .count();
         ensure!(
-            expected.len() <= self.inner.capacity.saturating_sub(state.entries.len()),
+            expected.len() <= self.inner.capacity.saturating_sub(ordinary),
             "fleet task capacity exhausted"
         );
         let mut jobs = std::collections::BTreeSet::new();
@@ -145,6 +164,10 @@ impl TransferTasks {
                 "fleet task requires explicit local SingleOwner profile"
             );
             let digest = grant.grant().job_digest;
+            ensure!(
+                !state.directory_member(&digest),
+                "directory job requires its original task scope"
+            );
             ensure!(
                 jobs.insert(digest)
                     && !state
@@ -170,6 +193,50 @@ impl TransferTasks {
         F: Future<Output = Result<PeerCommitObservation>> + Send + 'static,
         W: FnOnce(CancelToken) -> F + Send + 'static,
     {
+        self.launch_inner(expected, budget, false, move |cancel| async move {
+            worker(cancel).await.map(SourceStopOutcome::Completed)
+        })
+    }
+    /// Explicit native task mode. User cancellation signals the owned worker and
+    /// retains it for at most one existing send5s + stop5s window, always capped
+    /// by the original task budget. Runtime shutdown still drops it promptly.
+    pub fn launch_cooperative<F, W>(
+        &self,
+        expected: ValidatedGrant,
+        budget: Duration,
+        worker: W,
+    ) -> Result<Uuid>
+    where
+        F: Future<Output = Result<SourceStopOutcome>> + Send + 'static,
+        W: FnOnce(CancelToken) -> F + Send + 'static,
+    {
+        self.launch_inner(expected, budget, true, worker)
+    }
+    pub(crate) fn launch_inner<F, W>(
+        &self,
+        expected: ValidatedGrant,
+        budget: Duration,
+        cooperative: bool,
+        worker: W,
+    ) -> Result<Uuid>
+    where
+        F: Future<Output = Result<SourceStopOutcome>> + Send + 'static,
+        W: FnOnce(CancelToken) -> F + Send + 'static,
+    {
+        self.launch_scoped(expected, budget, cooperative, None, worker)
+    }
+    pub(crate) fn launch_scoped<F, W>(
+        &self,
+        expected: ValidatedGrant,
+        budget: Duration,
+        cooperative: bool,
+        scope: Option<&DirectoryTaskScope>,
+        worker: W,
+    ) -> Result<Uuid>
+    where
+        F: Future<Output = Result<SourceStopOutcome>> + Send + 'static,
+        W: FnOnce(CancelToken) -> F + Send + 'static,
+    {
         ensure!(
             expected.lease_profile() == LeaseProfile::SingleOwner,
             "fleet task requires explicit local SingleOwner profile"
@@ -193,12 +260,29 @@ impl TransferTasks {
                 .any(|v| v.job_digest == expected.grant().job_digest),
             "fleet task already registered for job"
         );
-        ensure!(
-            state.entries.len() < self.inner.capacity,
-            "fleet task capacity exhausted"
-        );
+        let directory = if let Some(scope) = scope {
+            self.directory_owner(scope)?;
+            state.check_directory(scope.id, &expected)?;
+            Some(scope.id)
+        } else {
+            ensure!(
+                !state.directory_member(&expected.grant().job_digest),
+                "directory job requires its original task scope"
+            );
+            ensure!(
+                state
+                    .entries
+                    .values()
+                    .filter(|e| e.directory.is_none())
+                    .count()
+                    < self.inner.capacity,
+                "fleet task capacity exhausted"
+            );
+            None
+        };
         let id = Uuid::new_v4();
         let entry = Arc::new(Entry {
+            directory,
             job_digest: expected.grant().job_digest,
             snapshot: Mutex::new(TaskSnapshot {
                 id,
@@ -211,13 +295,23 @@ impl TransferTasks {
                 peer_reported_coverage_bytes: None,
                 peer_reported_committed_bytes: None,
                 peer_observation: None,
+                peer_stop_observation: None,
                 failure: None,
                 remote_cleanup_confirmed: false,
                 source_history: None,
             }),
             cancel: CancelToken::new(),
+            hard_stop: CancelToken::new(),
             done: AtomicBool::new(false),
         });
+        if let Some(parent) = directory {
+            state
+                .directories
+                .get_mut(&parent)
+                .expect("checked parent")
+                .tasks
+                .push(id);
+        }
         state.entries.insert(id, entry.clone());
         self.inner.active.fetch_add(1, Ordering::AcqRel);
         // Construct outside the async block: even a never-polled/cancelled Tokio
@@ -252,6 +346,7 @@ impl TransferTasks {
             }
             enum End {
                 Observation(Box<PeerCommitObservation>),
+                PeerStop(Box<PeerStopObservation>),
                 Failed,
                 Stop,
                 Deadline,
@@ -263,12 +358,35 @@ impl TransferTasks {
                 let future = Box::pin(factory(entry.cancel.clone()));
                 tokio::select! {
                     biased;
-                    result = future => match result { Ok(v) => End::Observation(Box::new(v)), Err(_) => End::Failed },
-                    _ = entry.cancel.wait() => End::Stop,
+                    result = future => match result {
+                        Ok(SourceStopOutcome::Completed(v)) => End::Observation(Box::new(v)),
+                        Ok(SourceStopOutcome::PeerReportedStoppedRetained(v)) => End::PeerStop(Box::new(v)),
+                        Err(_) if cooperative && entry.cancel.is_cancelled() => End::Stop,
+                        Err(_) => End::Failed,
+                    },
+                    _ = entry.hard_stop.wait() => End::Stop,
+                    _ = cooperative_cancel_limit(&entry.cancel, cooperative) => End::Stop,
                     _ = tokio::time::sleep(budget) => End::Deadline,
                 }
             };
             match end {
+                End::PeerStop(observation)=>{
+                    if cooperative && entry.cancel.is_cancelled()
+                        && observation.job_digest()==expected.grant().job_digest
+                        && observation.binding()==&expected.grant().binding
+                        && observation.bytes_received()<=expected.job().bytes_total
+                        && observation.cleanup()==super::control::Cleanup::Retained {
+                        let mut snapshot=entry.snapshot.lock().unwrap_or_else(|p|p.into_inner());
+                        if !snapshot.phase.is_terminal() {
+                            snapshot.phase=TaskPhase::Interrupted;
+                            snapshot.peer_reported_coverage_bytes=Some(observation.bytes_received());
+                            snapshot.peer_stop_observation=Some(*observation);
+                            snapshot.failure=Some(TaskFailure::LocalStop);
+                        }
+                    } else {
+                        finish(&entry,TaskPhase::Failed,None,Some(TaskFailure::ReceiptMismatch));
+                    }
+                }
                 End::Observation(observation) => {
                     let receipt = observation.receipt();
                     if observation.job_digest() == expected.grant().job_digest
@@ -400,6 +518,10 @@ impl TransferTasks {
             entry.done.load(Ordering::Acquire),
             "fleet task still active"
         );
+        ensure!(
+            entry.directory.is_none(),
+            "directory task history cannot be forgotten"
+        );
         state.entries.remove(&id);
         Ok(())
     }
@@ -422,6 +544,7 @@ impl TransferTasks {
                 .map_err(|_| anyhow::anyhow!("fleet task snapshot poisoned"))?;
             if !s.phase.is_terminal() {
                 s.phase = TaskPhase::CancelRequested;
+                entry.hard_stop.cancel();
                 entry.cancel.cancel();
             }
         }
@@ -443,6 +566,15 @@ impl TransferTasks {
         }
     }
 }
+async fn cooperative_cancel_limit(cancel: &CancelToken, cooperative: bool) {
+    cancel.wait().await;
+    if cooperative {
+        // One already-admitted send and one bounded stop attempt. The outer
+        // original task deadline and hard shutdown remain independent limits.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
 fn finish(
     entry: &Entry,
     phase: TaskPhase,

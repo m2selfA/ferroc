@@ -94,6 +94,61 @@ impl IdentityKey {
             .try_into()
             .expect("Ed25519 signature size"))
     }
+    /// Only the closed direct-candidate domain, never arbitrary bytes.
+    #[cfg(any(feature = "fleet-quic", test))]
+    pub(super) fn sign_candidate_claim(
+        &self,
+        message: &super::candidate::SigningMessage<'_>,
+    ) -> Result<[u8; 64]> {
+        let (expected, bytes) = message.identity_and_bytes()?;
+        ensure!(
+            self.public() == expected,
+            "identity does not match candidate role"
+        );
+        Ok(self
+            .0
+            .sign(&bytes)
+            .as_ref()
+            .try_into()
+            .expect("Ed25519 signature size"))
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn sign_retirement_vote(
+        &self,
+        message: &super::retirement_vote::SigningMessage<'_>,
+    ) -> Result<[u8; 64]> {
+        let (expected, bytes) = message.identity_and_bytes();
+        ensure!(
+            self.public() == expected,
+            "identity does not match retirement vote role"
+        );
+        Ok(self
+            .0
+            .sign(&bytes)
+            .as_ref()
+            .try_into()
+            .expect("Ed25519 signature size"))
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn sign_relay_decision(
+        &self,
+        message: &super::retirement_vote::relay_decision::SigningMessage<'_>,
+    ) -> Result<[u8; 64]> {
+        let (expected, bytes) = message.identity_and_bytes();
+        ensure!(
+            self.public() == expected,
+            "identity does not match relay decision role"
+        );
+        Ok(self
+            .0
+            .sign(&bytes)
+            .as_ref()
+            .try_into()
+            .expect("Ed25519 signature size"))
+    }
+
     pub fn sign(&self, t: &Transcript, role: Direction) -> Result<[u8; 64]> {
         self.sign_with_profile(t, role, super::job::LeaseProfile::Rotating)
     }

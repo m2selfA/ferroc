@@ -1,0 +1,20 @@
+# Stock directory partition admission (#90)
+
+## Local configuration and behavior
+
+The stock target can use a partition previously created by `DirectoryNamespace`'s native API. Add `"targetPartition":{"namespace":"<absolute namespace path>","name":"alpha"}` to the target's local confirmation, not the source's. The catalog target must be that partition's `data/alpha`, the target setup `transfer.hostDb` must point to its original `state/alpha/host.db`, and the target policy must allow exactly that data root and database parent. This does not add a partition-creation CLI, automatic assignment, legacy adoption, or a relay message. Unmanaged directory targets continue to use their existing configuration.
+
+The target checks binding before directory preparation or connecting. The checked `OwnerFence` stays owned by the directory session and is shared with each target worker. The host opens SQLite from that same fence, without acquiring a new lock by path. Binding and nonce are verified on host opening. The receiver checks the approved root identity and resolved destination before journal admission, and repeats the scope check through the existing stage checks. File/SQL/lease checks, per-database capacity, and debt handling remain in force. A scope check is not a filesystem sandbox or a promise against same-user external modifications.
+
+The unmanaged stock directory path rejects managed roots and planned write destinations under a managed namespace, including planned child directories under a broader root. Unbound fresh receiver admission and ordinary parent preparation also check managed ancestry. The additional v3 checks are defense in depth: the ancestor-path test is a directed control, not a reproduced stock bypass. No general claim about unrelated transfer modes or legacy binaries is made.
+
+## Verified evidence
+
+- Linux v3: one explicit stock case, ten scope tests, and 222 receiver regression tests passed. One scope helper and five receiver members were ignored in their respective groups. Strict Clippy, formatting, default build and explicit MSVC compile checks passed.
+- Stock Linux: independent source, target and relay on 3dv0 loopback. The omitted binding, cross-partition database and broader target policy were rejected before a connection. The accepted catalog published 3 B and 131073 B. The independently recalculated JobSpecs, source and target events, SQL and file SHA-256 matched. A competing native owner could not acquire the same DB after connection or after final target drain, and could reopen it after the target exited. The schema-11 journal had two completed rows with no live stages, and the original binding nonce remained in the database.
+- Windows NTFS v3: nine scope tests and 17 fence tests passed, with two helper ignores. This includes the managed child path rejection under an unbound ancestor, not stock Windows end-to-end DATA. V2's 42 Windows native tests are retained separately and are not part of the v3 count. The v1 candidate's strict Clippy refusal is preserved; v2 removed the redundant unit expression, and v3 added the planned-path checks and reverified.
+- Exact integrated 275-input manifest `4d60fed8994a042785a07184db1e48f4528d27bb8a69e8ea4ea06e95c0e73082`. The reversible 12-file patch used read-back-verified managed recovery `backup-ecff7504-5df6-4b39-990c-ad19b7348389` for the 274-input baseline. 221 Linux artifacts across the three rounds and 40 Windows v3 artifacts passed hash readback; original Windows v3 results were reread on 3dv0. All 18 stock child PIDs from the three rounds were absent afterward, their isolated ports were rebound, and the existing agent's PID and executable path were still present.
+
+Acceptance: `artifacts/3dv0-main-development/directory-scope-stock90-v1/integration-v3.json`, SHA-256 `059f4edd6420c28a254c7c1800a0075313fc28b218abeccdccf900eada540133`.
+
+No full regression, automatic partition orchestration, network scale, cross-host acceptance, native Windows stock DATA, or deployment was performed.

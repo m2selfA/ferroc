@@ -153,6 +153,18 @@ impl SetupOffer {
         };
         Ok((self.grant.binding.clone(), self.digest(profile)?))
     }
+    /// Structural declared-profile validation only; no peer trust/signature proof.
+    pub(super) fn routing_grant(&self) -> Result<ValidatedGrant> {
+        self.shape()?;
+        self.grant.clone().validate_for_profile(
+            self.job.clone(),
+            if self.profile == 0 {
+                LeaseProfile::Rotating
+            } else {
+                LeaseProfile::SingleOwner
+            },
+        )
+    }
     /// UNTRUSTED metadata for a coordinator's independent local decision.
     pub fn offered_job(&self) -> &JobSpec {
         &self.job
@@ -570,6 +582,45 @@ pub(crate) fn begin_source<'a>(
         offer,
     ))
 }
+fn verified_target_offer(
+    context: &LocalContext<'_>,
+    p: &ValidatedGrant,
+    offer: &SetupOffer,
+    now: u64,
+) -> Result<Snapshot> {
+    offer.matches(p, context.peer.profile)?;
+    let snapshot = context.snapshot(p, Direction::TargetToSource, now)?;
+    ensure!(
+        snapshot.source == offer.source_identity && snapshot.target == offer.target_identity,
+        "unapproved setup identities"
+    );
+    verify(
+        snapshot.source,
+        &offer.bytes(context.peer.profile)?,
+        &offer.signature,
+    )?;
+    Ok(snapshot)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn precheck_target_offer(
+    runtime: &Runtime,
+    gate: Arc<Mutex<()>>,
+    store: &IdentityStore,
+    p: &ValidatedGrant,
+    peer: SetupPeer<'_>,
+    offer: &SetupOffer,
+    now: u64,
+) -> Result<()> {
+    let context = LocalContext {
+        runtime,
+        gate,
+        store,
+        peer,
+    };
+    verified_target_offer(&context, p, offer, now).map(|_| ())
+}
+
 pub(crate) fn accept_target<'a>(
     runtime: &'a Runtime,
     gate: Arc<Mutex<()>>,
@@ -585,17 +636,7 @@ pub(crate) fn accept_target<'a>(
         store,
         peer,
     };
-    offer.matches(p, peer.profile)?;
-    let snapshot = context.snapshot(p, Direction::TargetToSource, now)?;
-    ensure!(
-        snapshot.source == offer.source_identity && snapshot.target == offer.target_identity,
-        "unapproved setup identities"
-    );
-    verify(
-        snapshot.source,
-        &offer.bytes(peer.profile)?,
-        &offer.signature,
-    )?;
+    let snapshot = verified_target_offer(&context, p, &offer, now)?;
     let ephemeral = EphemeralKey::generate();
     let approval = context.approve(
         p,

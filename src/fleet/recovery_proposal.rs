@@ -78,20 +78,99 @@ pub fn propose_next(
     observed: &RecoveryDraftObservation,
     options: RecoveryProposalOptions,
 ) -> Result<ProposedRecovery> {
+    propose_next_with_policy(observed, options, false, false)
+}
+
+/// Propose a fresh grant and job identity without extending the old job deadline.
+/// The role descriptions explicitly require that same fixed deadline at load.
+pub fn propose_within_old_deadline(
+    observed: &RecoveryDraftObservation,
+    options: RecoveryProposalOptions,
+) -> Result<ProposedRecovery> {
+    propose_next_with_policy(observed, options, true, false)
+}
+
+/// Prepare an explicit bounded operation step. Its key survives regenerating a
+/// proposal, but every candidate still needs fresh, exact bilateral proofs.
+pub fn propose_for_operation(
+    observed: &RecoveryDraftObservation,
+    options: RecoveryProposalOptions,
+) -> Result<ProposedRecovery> {
+    propose_next_with_policy(observed, options, true, true)
+}
+
+const OPERATION_KEY_PREFIX: &str = "resume-op-v1:";
+
+fn operation_key(lineage: Uuid, generation: u64) -> String {
+    format!("{OPERATION_KEY_PREFIX}{}:{generation}", lineage.simple())
+}
+
+/// The reserved key family cannot be relabelled or downgraded by a local
+/// recovery descriptor. Historical manual jobs use unreserved keys.
+pub(super) fn validate_operation_keys(
+    old: &str,
+    new: &str,
+    lineage: Uuid,
+    generation: u64,
+) -> Result<bool> {
+    if !old.starts_with(OPERATION_KEY_PREFIX) && !new.starts_with(OPERATION_KEY_PREFIX) {
+        return Ok(false);
+    }
+    ensure!(
+        !lineage.is_nil() && generation > 0 && new == operation_key(lineage, generation),
+        "recovery operation key differs from lineage or generation"
+    );
+    ensure!(
+        if generation == 1 {
+            !old.starts_with(OPERATION_KEY_PREFIX)
+        } else {
+            old == operation_key(lineage, generation - 1)
+        },
+        "recovery operation predecessor is not the preceding step"
+    );
+    Ok(true)
+}
+
+fn propose_next_with_policy(
+    observed: &RecoveryDraftObservation,
+    options: RecoveryProposalOptions,
+    retain_job_deadline: bool,
+    bind_operation: bool,
+) -> Result<ProposedRecovery> {
     options.validate()?;
     ensure!(
         observed.checkpoint().bytes() <= options.max_prefix_bytes,
         "next proposal checkpoint exceeds local budget"
     );
     let old = observed.old_job();
-    let mut job = old.clone();
-    job.transfer_id = Uuid::new_v4();
-    job.file_id = Uuid::new_v4();
-    job.idempotency_key = format!("resume-{}", Uuid::new_v4());
-    job.deadline_ms = options
+    let expires_at_ms = options
         .issued_at_ms
         .checked_add(options.duration_ms)
         .context("next proposal deadline overflow")?;
+    let job_deadline_ms = if retain_job_deadline {
+        ensure!(
+            expires_at_ms <= old.deadline_ms,
+            "bounded recovery lease exceeds the original job deadline"
+        );
+        old.deadline_ms
+    } else {
+        expires_at_ms
+    };
+    let mut job = old.clone();
+    job.transfer_id = Uuid::new_v4();
+    job.file_id = Uuid::new_v4();
+    job.idempotency_key = if bind_operation {
+        operation_key(options.lineage_id, options.generation)
+    } else {
+        format!("resume-{}", Uuid::new_v4())
+    };
+    validate_operation_keys(
+        &old.idempotency_key,
+        &job.idempotency_key,
+        options.lineage_id,
+        options.generation,
+    )?;
+    job.deadline_ms = job_deadline_ms;
     let grant = issuance::propose(
         job,
         ProposalOptions {
@@ -105,11 +184,14 @@ pub fn propose_next(
     )?;
     let condition = ResumeProposal::build(old, observed.checkpoint(), &grant)?;
     let b = &grant.grant().binding;
-    let recovery = json!({
+    let mut recovery = json!({
         "oldJob": old, "checkpoint": observed.checkpoint(),
         "maxPrefixBytes": options.max_prefix_bytes,
         "lineageId": options.lineage_id, "generation": options.generation,
     });
+    if retain_job_deadline {
+        recovery["retainJobDeadline"] = json!(true);
+    }
     let source_round = json!({
         "id": Uuid::new_v4(), "role": "source", "job": grant.job(),
         "sourceSession": b.source_session, "targetSession": b.target_session,

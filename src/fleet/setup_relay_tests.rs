@@ -1,8 +1,27 @@
 use super::*;
+#[cfg(feature = "fleet-quic")]
+#[path = "candidate_relay_tests.rs"]
+mod candidate_relay_tests;
+#[cfg(feature = "fleet-quic")]
+#[path = "fallback_route_relay_tests.rs"]
+mod fallback_route_relay_tests;
 #[path = "history_stdio_tests.rs"]
 mod history_stdio_tests;
+#[cfg(feature = "fleet-quic")]
+#[path = "stock_candidate_relay_tests.rs"]
+mod stock_candidate_relay_tests;
 #[tokio::test]
 async fn signed_setup_crosses_real_ws_then_local_leased_aead_roundtrip() {
+    signed_setup_round(false).await;
+}
+
+#[cfg(feature = "fleet-quic")]
+#[tokio::test]
+async fn live_signed_candidates_cross_the_existing_setup_relay() {
+    signed_setup_round(true).await;
+}
+
+async fn signed_setup_round(candidates: bool) {
     use crate::{
         config::Policy,
         fleet::{
@@ -19,7 +38,9 @@ async fn signed_setup_crosses_real_ws_then_local_leased_aead_roundtrip() {
     use rand_core::{OsRng, RngCore};
     use sha2::{Digest, Sha256};
     use zeroize::Zeroizing;
-    let (root, url, relay, _broker, server) = start_server(true).await;
+    let (root, url, relay, broker, server) = start_server(true).await;
+    #[cfg(not(feature = "fleet-quic"))]
+    let _ = &broker;
     let fleet = Uuid::new_v4();
     let wrap = || {
         let mut key = Zeroizing::new([0u8; 32]);
@@ -56,8 +77,12 @@ async fn signed_setup_crosses_real_ws_then_local_leased_aead_roundtrip() {
     let source = root.path().join("work-a/input.bin");
     std::fs::write(&source, b"abc").unwrap();
     let target = root.path().join("work-b/output.bin");
-    let ra = Runtime::new(Policy::new(vec![root.path().join("work-a")], false).unwrap());
-    let rb = Runtime::new(Policy::new(vec![root.path().join("work-b")], false).unwrap());
+    let ra = Arc::new(Runtime::new(
+        Policy::new(vec![root.path().join("work-a")], false).unwrap(),
+    ));
+    let rb = Arc::new(Runtime::new(
+        Policy::new(vec![root.path().join("work-b")], false).unwrap(),
+    ));
     let job = JobSpec {
         version: JOB_VERSION,
         fleet_id: fleet,
@@ -71,7 +96,11 @@ async fn signed_setup_crosses_real_ws_then_local_leased_aead_roundtrip() {
         sha256: Sha256::digest(b"abc").into(),
         overwrite: false,
         pre_image_sha256: None,
-        route: RoutePolicy::RelayOnly,
+        route: if candidates {
+            RoutePolicy::DirectPreferred
+        } else {
+            RoutePolicy::RelayOnly
+        },
         deadline_ms: 60_100,
         idempotency_key: "real-ws-signed-setup".into(),
     };
@@ -100,8 +129,8 @@ async fn signed_setup_crosses_real_ws_then_local_leased_aead_roundtrip() {
         endpoint_slot: EndpointSlot::Primary,
         profile: LeaseProfile::SingleOwner,
     };
-    let mut ws_a = native(&url, A).await;
-    let mut ws_b = native(&url, B).await;
+    let mut ws_a = setup_socket(&url, A, candidates).await;
+    let mut ws_b = setup_socket(&url, B, candidates).await;
     let (pending_a, offer) = ra.begin_fleet_setup(&a, &proposal, peer_a, 200).unwrap();
     let id = Uuid::new_v4();
     send(&mut ws_a,json!({"stage":"offer","id":id,"peerDevice":B,"payload":String::from_utf8(offer.encode().unwrap()).unwrap()})).await;
@@ -136,11 +165,62 @@ async fn signed_setup_crosses_real_ws_then_local_leased_aead_roundtrip() {
         )
         .unwrap();
     let anchor = || TrustedTimeAnchor::approved_window(ClockSample::now(), 200, 201).unwrap();
-    let mut records_a = ready_a.authenticate(anchor()).unwrap();
-    let mut records_b = ready_b.authenticate(anchor()).unwrap();
+    let received = if candidates {
+        #[cfg(not(feature = "fleet-quic"))]
+        unreachable!("candidate fixture is feature gated");
+        #[cfg(feature = "fleet-quic")]
+        {
+            use crate::fleet::{
+                protocol::Direction,
+                setup_agent::{ConfiguredSetupPeer, LocalSetupApproval},
+            };
+            let approval = |identity, device: &str, fingerprint| LocalSetupApproval {
+                identity: Arc::new(identity),
+                proposal: proposal.clone(),
+                peer: ConfiguredSetupPeer {
+                    device: device.into(),
+                    fingerprint,
+                    slot: EndpointSlot::Primary,
+                    profile: LeaseProfile::SingleOwner,
+                },
+                now: Arc::new(|| Ok(200)),
+            };
+            let a = ra
+                .authenticate_fleet_setup(
+                    ready_a,
+                    approval(a, B, bf),
+                    Direction::SourceToTarget,
+                    anchor(),
+                )
+                .unwrap();
+            let b = rb
+                .authenticate_fleet_setup(
+                    ready_b,
+                    approval(b, A, af),
+                    Direction::TargetToSource,
+                    anchor(),
+                )
+                .unwrap();
+            let (mut a, mut b) =
+                candidate_relay_tests::exchange_live(id, a, b, &mut ws_a, &mut ws_b).await;
+            assert!(!a.test_route_ticket_held() && !b.test_route_ticket_held());
+            timeout(Duration::from_secs(1), async {
+                while broker.counts().0 != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(broker.counts(), (0, 1));
+            b.open_record(&a.seal_data(0, b"abc").unwrap()).unwrap()
+        }
+    } else {
+        let mut a = ready_a.authenticate(anchor()).unwrap();
+        let mut b = ready_b.authenticate(anchor()).unwrap();
+        b.open_record(&a.seal_data(0, b"abc").unwrap()).unwrap()
+    };
     // LOCAL record readback only: DATA is NOT sent over the control socket.
-    let data = records_a.seal_data(0, b"abc").unwrap();
-    match records_b.open_record(&data).unwrap() {
+    match received {
         PeerRecord::Data { bytes, .. } => assert_eq!(&bytes[..], b"abc"),
         _ => panic!("expected local DATA readback"),
     }
@@ -688,6 +768,15 @@ async fn native(url: &str, id: &str) -> Client {
     assert_eq!(welcome["fleetSetupProtocol"], 1);
     ws
 }
+async fn setup_socket(url: &str, id: &str, candidates: bool) -> Client {
+    if !candidates {
+        return native(url, id).await;
+    }
+    #[cfg(feature = "fleet-quic")]
+    return candidate_relay_tests::candidate_socket(url, id).await;
+    #[cfg(not(feature = "fleet-quic"))]
+    unreachable!("candidate fixture is feature gated");
+}
 async fn history_native(url: &str, id: &str) -> Client {
     history_native_version(url, id, 1).await
 }
@@ -913,6 +1002,8 @@ async fn native_tcp_ws_forwards_three_phases_and_rejects_replay_replacement_paus
             token_hash: super::super::hash(&token("queue-target")),
             setup_scope: Some(broker.scope()),
             route_scope: None,
+            #[cfg(feature = "fleet-quic")]
+            candidate_enabled: false,
             history_enabled: false,
             history_version: None,
         },
@@ -927,7 +1018,11 @@ async fn native_tcp_ws_forwards_three_phases_and_rejects_replay_replacement_paus
         .generation
         .clone();
     let raw=json!({"type":"fleetSetup","request":{"stage":"offer","id":Uuid::new_v4(),"peerDevice":"queue-target","payload":public_offer(A,"queue-target",3)}}).to_string();
-    assert!(forward(&relay, &broker, A, &source_gen, &raw).is_err());
+    assert!(
+        forward(&relay, &broker, None, A, &source_gen, &raw)
+            .await
+            .is_err()
+    );
     let after = broker.counts();
     assert_eq!(after.0, before.0);
     assert_eq!(after.1, before.1 + 1);

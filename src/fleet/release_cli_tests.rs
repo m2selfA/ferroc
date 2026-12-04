@@ -1,3 +1,171 @@
+#[test]
+fn malformed_selection_is_refused_before_owner_recovery() {
+    let (_t, root, db, runtime) = fixture();
+    let policy = Policy::new(vec![root.clone()], false).unwrap();
+    let (key, old, _) = stopped_named(&db, &policy);
+    let before = {
+        let f = OwnerFence::acquire(&db).unwrap();
+        let mut c = f.open_connection().unwrap();
+        serde_json::to_value(c.journal().unwrap().get(&key).unwrap().unwrap()).unwrap()
+    };
+    for digest in ["é".repeat(32), "not-hex".into()] {
+        assert!(
+            run(
+                &runtime,
+                ReleaseArgs {
+                    db: db.clone(),
+                    root: vec![root.clone()],
+                    recover_owner: Some(old),
+                    release: true,
+                    digest: Some(digest),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+    let f = OwnerFence::acquire(&db).unwrap();
+    let mut c = f.open_connection().unwrap();
+    assert_eq!(
+        serde_json::to_value(c.journal().unwrap().get(&key).unwrap().unwrap()).unwrap(),
+        before
+    );
+}
+#[cfg(not(windows))]
+#[test]
+fn unsupported_discard_refuses_before_schema_or_recovery() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: ReleaseArgs,
+    }
+    let (_t, root, db, runtime) = fixture();
+    let before = std::fs::read(&db).unwrap();
+    let args = Cli::try_parse_from([
+        "release",
+        "--db",
+        db.to_str().unwrap(),
+        "--root",
+        root.to_str().unwrap(),
+        "--recover-owner",
+        &Uuid::new_v4().to_string(),
+        "--release",
+        "--digest",
+        &"0".repeat(64),
+        "--discard-empty-stage",
+        "--expected-revision",
+        "1",
+        "--expected-file-id",
+        "win-00000000-0000000000000001",
+    ])
+    .unwrap();
+    let error = run(&runtime, args.args).unwrap_err();
+    assert!(error.to_string().contains("only on Windows"));
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn content_flags_are_separate_and_fail_before_database_initialization() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: ReleaseArgs,
+    }
+    let (_t, root, db, runtime) = fixture();
+    let raw = std::fs::read(&db).unwrap();
+    let base = vec![
+        "release".to_string(),
+        "--db".into(),
+        db.display().to_string(),
+        "--root".into(),
+        root.display().to_string(),
+        "--recover-owner".into(),
+        Uuid::new_v4().to_string(),
+        "--release".into(),
+        "--digest".into(),
+        "0".repeat(64),
+        "--expected-revision".into(),
+        "1".into(),
+        "--expected-file-id".into(),
+        "win-00000000-0000000000000001".into(),
+    ];
+    for flags in [
+        vec!["--discard-stage"],
+        vec!["--expected-bytes", "3"],
+        vec![
+            "--discard-stage",
+            "--discard-empty-stage",
+            "--expected-bytes",
+            "3",
+            "--expected-sha256",
+            "00",
+        ],
+    ] {
+        let mut argv = base.clone();
+        argv.extend(flags.into_iter().map(str::to_owned));
+        assert!(Cli::try_parse_from(argv).is_err());
+    }
+    for (bytes, sha) in [
+        ("0", "0".repeat(64)),
+        ("1073741825", "0".repeat(64)),
+        ("3", "é".repeat(32)),
+    ] {
+        let mut argv = base.clone();
+        argv.extend([
+            "--discard-stage".into(),
+            "--expected-bytes".into(),
+            bytes.into(),
+            "--expected-sha256".into(),
+            sha,
+        ]);
+        let cli = Cli::try_parse_from(argv).unwrap();
+        assert!(run(&runtime, cli.args).is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), raw);
+    }
+}
+
+#[test]
+fn received_disposal_flags_require_exact_intent_for_missing_object() {
+    use clap::Parser;
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        args: ReleaseArgs,
+    }
+    let base = [
+        "release",
+        "--db",
+        "db",
+        "--root",
+        "root",
+        "--release",
+        "--recover-owner",
+        "11111111-1111-1111-1111-111111111111",
+        "--digest",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "--expected-revision",
+        "1",
+        "--expected-file-id",
+        "win-00000000-0000000000000001",
+        "--expected-bytes",
+        "0",
+        "--expected-sha256",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    ];
+    let mut args = base.to_vec();
+    args.push("--discard-received-stage");
+    assert!(Cli::try_parse_from(&args).is_ok());
+    args.push("--discard-stage");
+    assert!(Cli::try_parse_from(&args).is_err());
+    let mut args = base.to_vec();
+    args.push("--confirm-disposal-absence");
+    assert!(Cli::try_parse_from(&args).is_err());
+    args.extend(["--disposal-intent", "22222222-2222-2222-2222-222222222222"]);
+    assert!(Cli::try_parse_from(&args).is_ok());
+}
+
 use super::*;
 use crate::config::Policy;
 use crate::fleet::{
@@ -88,6 +256,7 @@ fn absent_named_stage_is_released_after_owner_takeover() {
             release: true,
             digest: Some(digest),
             fingerprint: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -128,6 +297,7 @@ fn wrong_fingerprint_is_refused_before_any_release() {
             release: true,
             digest: Some(digest),
             fingerprint: Some("00".repeat(32)),
+            ..Default::default()
         },
     )
     .unwrap_err();
@@ -158,6 +328,7 @@ fn present_object_is_never_released() {
             release: false,
             digest: None,
             fingerprint: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -171,6 +342,7 @@ fn present_object_is_never_released() {
             release: true,
             digest: Some(digest),
             fingerprint: Some(fingerprint),
+            ..Default::default()
         },
     )
     .unwrap_err();

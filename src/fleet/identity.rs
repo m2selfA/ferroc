@@ -37,6 +37,10 @@ impl Fingerprint {
     pub fn hex(&self) -> String {
         hex(&self.0)
     }
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn bytes(&self) -> [u8; 32] {
+        self.0
+    }
 }
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;

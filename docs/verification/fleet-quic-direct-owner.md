@@ -1,0 +1,19 @@
+# Single-attempt QUIC owners (#85)
+
+This is an isolated candidate, not a stock transport change. The new source and target entry points each consume one locally approved Auto `RoutePlan` and its original STUN UDP socket, and require a `DirectPreferred` `SingleOwner` grant. A completed mTLS and grant handshake returns a private pending connection, not `FleetLink`. Dropping that owner closes the endpoint. The existing direct wrappers still convert successful handshakes into `FleetLink` in the isolated candidate; the new owner entry points cannot do so.
+
+The source may return a local retirement record only after the existing pre-certificate connectivity timeout classification. The target may return one only when its cutoff expires without Quinn yielding `Incoming`. Before returning either record, the candidate closes the endpoint and waits for Quinn `wait_idle()` within the original absolute route deadline. At or after that deadline it returns an error, not a retirement record. Cancellation, a wrong pin, and an authenticated peer's stall during grant confirmation do not produce retirement records. The returned record retains the original plan, grant digest and role-specific reason. It describes this attempt and Quinn's connection drain, not instantaneous OS port release, any peer-side action, or exclusivity across independent plans.
+
+No caller turns these records into authenticated setup votes yet. They do not mint tickets, alter lease state, select a shared carrier, or enter a file pump. The next increment has to bind the record and the current authenticated setup transcript, deliver the two roles' observations, and prove that a lost or contradictory decision cannot cause unilateral DATA admission.
+
+## Verification
+
+The initial formatter stopped before testing because the separate test module had not yet been added. The first complete run (`run-v1`) then passed five and failed one: the silent-source case returned a retirement record but the exact original UDP port could not be rebound within the fixture's two-second observation window. The original source and failure log are retained. Quinn's pinned `0.11.12` endpoint implementation distinguishes `close()` from `wait_idle()`; the observed failure establishes that requesting local closure was insufficient to claim drain.
+
+The corrected candidate (`candidate-v2`) waits for drain without changing the governing deadline. Seven directed socket tests passed, including a silent source using the original STUN tuple and a ten-second test route budget, an idle target, a real mTLS/grant success that stays pending, wrong leaf pin, an authenticated confirmation stall, cancellation, and a shorter live test route whose drain reaches its existing deadline and must not return a record. The two-second rebind assertion remains after the positive retirement; it is a fixture observation, not a product guarantee. In the pending-success case dropping one pending owner was observed as application close on the other side.
+
+Linux v2: 59 distinct directed cases (7 owner, 4 frame, 10 QUIC DATA, 38 route), zero failures. Strict `fleet-quic` Clippy, default and `fleet-core` test compilation, rustfmt and explicit `x86_64-pc-windows-msvc` cross-check passed. No Windows-native, new cross-host, or full regression run is claimed.
+
+## Provenance
+
+Evidence: `artifacts/3dv0-main-development/quic-direct-owner-v1/`. Baseline manifest SHA-256 `bebbc14adca6cd1e0eb915564c461a3e20959e72a7e5975e2e894a81c7f76022`; candidate v2 owner SHA-256 `48a9de57035c51cb43f4547a0037d7522334411a1e4286a421b29663a7f86989`; 33-member source/log evidence manifest SHA-256 `f7a6b835f287cd8608b8b5f391d56211785f357a65bd72ca9a1b324d0016381c`. The active product source matches the baseline. Neither the earlier model nor this implementation is merged; no network rules, active service, release, or #90 evidence changed. #84's reverse ingress diagnosis remains open and is not inferred from the loopback tests.

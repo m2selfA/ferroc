@@ -13,11 +13,28 @@ use std::{
 };
 
 pub const MAX_HASHED_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[cfg(any(windows, target_os = "linux"))]
+fn observed_directory(
+    limits: ScanLimits,
+    modified: std::time::SystemTime,
+) -> Result<super::manifest::EntryKind> {
+    use super::manifest::EntryKind;
+    if !limits.include_directory_mtime {
+        return Ok(EntryKind::Directory);
+    }
+    let ns = super::file_mtime::unix_nanos(modified);
+    Ok(EntryKind::DirectoryWithMtime {
+        mtime_ns: i64::try_from(ns)
+            .map_err(|_| anyhow::anyhow!("directory mtime outside signed nanosecond range"))?,
+    })
+}
 #[derive(Clone, Copy, Debug)]
 pub struct ScanLimits {
     pub manifest: ManifestLimits,
     pub max_depth: usize,
     pub max_hashed_bytes: u64,
+    pub include_directory_mtime: bool,
 }
 impl Default for ScanLimits {
     fn default() -> Self {
@@ -25,6 +42,7 @@ impl Default for ScanLimits {
             manifest: ManifestLimits::default(),
             max_depth: super::manifest::MAX_DEPTH,
             max_hashed_bytes: 64 * 1024 * 1024,
+            include_directory_mtime: false,
         }
     }
 }
@@ -244,7 +262,7 @@ impl<F: FnMut(ScanEvent<'_>) -> Result<()>> WindowsScan<'_, F> {
     }
     fn walk(&mut self, path: &Path, relative: &str, depth: usize) -> Result<()> {
         use super::{
-            manifest::{EntryKind, ManifestEntry},
+            manifest::ManifestEntry,
             source_file::{object_id, open_object},
         };
         use anyhow::{Context, ensure};
@@ -305,10 +323,6 @@ impl<F: FnMut(ScanEvent<'_>) -> Result<()>> WindowsScan<'_, F> {
             }
             let metadata = std::fs::symlink_metadata(&child_path)?;
             if metadata.is_dir() {
-                self.entries.push(ManifestEntry {
-                    path: child.clone(),
-                    kind: EntryKind::Directory,
-                });
                 self.walk(&child_path, &child, depth + 1)?;
             } else {
                 let kind = self.hash(&child_path)?;
@@ -336,6 +350,12 @@ impl<F: FnMut(ScanEvent<'_>) -> Result<()>> WindowsScan<'_, F> {
                 && directory.metadata()?.modified()? == modified,
             "scan directory changed"
         );
+        if !relative.is_empty() {
+            self.entries.push(ManifestEntry {
+                path: relative.into(),
+                kind: observed_directory(self.limits, modified)?,
+            });
+        }
         Ok(())
     }
     fn hash(&mut self, path: &Path) -> Result<super::manifest::EntryKind> {

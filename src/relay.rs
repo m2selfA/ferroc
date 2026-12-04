@@ -81,6 +81,8 @@ struct Connected {
     setup_scope: Option<Uuid>,
     #[cfg(feature = "fleet-core")]
     route_scope: Option<Uuid>,
+    #[cfg(feature = "fleet-quic")]
+    candidate_enabled: bool,
     #[cfg(feature = "fleet-core")]
     history_enabled: bool,
     #[cfg(feature = "fleet-core")]
@@ -629,6 +631,15 @@ async fn socket(
             crate::fleet::setup_broker::Peer::new(&id, &generation)?;
             true
         } else { false };
+        #[cfg(feature = "fleet-quic")]
+        let candidate_enabled = if let Some(cap) = hello.get("fleetCandidateProtocol") {
+            ensure!(cap.as_u64() == Some(1) && setup_enabled, "candidate forwarding requires native setup and protocol 1");
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "fleet-quic"))]
+        ensure!(hello.get("fleetCandidateProtocol").is_none(), "candidate forwarding unavailable");
         #[cfg(feature = "fleet-core")]
         let history_version = if let Some(cap) = hello.get("fleetHistoryProtocol") {
             let version = cap.as_u64().context("history protocol version missing")?;
@@ -653,12 +664,15 @@ async fn socket(
             #[cfg(feature = "fleet-core")] token_hash:token_hash.clone(),
             #[cfg(feature = "fleet-core")] setup_scope:setup.as_ref().filter(|_|setup_enabled).map(|b|b.scope()),
             #[cfg(feature = "fleet-core")] route_scope:data.as_ref().filter(|_|data_enabled).map(|b|b.scope()),
+            #[cfg(feature = "fleet-quic")] candidate_enabled,
             #[cfg(feature = "fleet-core")] history_enabled,
             #[cfg(feature = "fleet-core")] history_version,
         }){let _=old.tx.try_send(Outbound::Close);}}
         let welcome=json!({"type":"welcome","protocol":1,"relayVersion":env!("CARGO_PKG_VERSION"),"serverTime":now()*1000});
         #[cfg(feature = "fleet-core")]
         let welcome=if setup_enabled {let mut v=welcome;v["fleetSetupProtocol"]=json!(1);v}else{welcome};
+        #[cfg(feature = "fleet-quic")]
+        let welcome=if candidate_enabled {let mut v=welcome;v["fleetCandidateProtocol"]=json!(1);v}else{welcome};
         #[cfg(feature = "fleet-core")]
         let welcome=if data_enabled{let mut v=welcome;v["fleetDataProtocol"]=json!(1);v}else{welcome};
         #[cfg(feature = "fleet-core")]
@@ -716,6 +730,19 @@ async fn socket(
                     Some(Outbound::Setup(delivery))=>{
                         let broker=setup.as_ref().context("native setup unavailable")?;
                         if setup_control::may_deliver(&s,broker,&delivery,&id,&generation).is_err(){broker.failed(&delivery);continue;}
+                        #[cfg(feature = "fleet-quic")]
+                        let cutoff = match setup_control::fallback_write_cutoff(&s,broker,data.as_deref(),&delivery) {
+                            Ok(cutoff) => cutoff,
+                            Err(_) => { broker.failed(&delivery); continue; }
+                        };
+                        #[cfg(feature = "fleet-quic")]
+                        let result = if let Some(until) = cutoff {
+                            match tokio::time::timeout_at(until.into(),send(&mut ws,delivery.frame())).await {
+                                Ok(result) => result,
+                                Err(e) => Err(e.into()),
+                            }
+                        } else { send(&mut ws,delivery.frame()).await };
+                        #[cfg(not(feature = "fleet-quic"))]
                         let result=send(&mut ws,delivery.frame()).await;
                         if result.is_err(){broker.failed(&delivery);}
                         result?;broker.sent(&delivery);
@@ -734,7 +761,9 @@ async fn socket(
                                 #[cfg(feature = "fleet-core")]
                                 Some("fleetRoute")=>{
                                     ensure!(data_enabled,"DATA routing not negotiated");
-                                    if route_control::forward(&s,data.as_ref().context("DATA control unavailable")?,&id,&generation,&text).is_err(){
+                                    if route_control::forward(&s,data.as_ref().context("DATA control unavailable")?,&id,&generation,&text,
+                                        #[cfg(feature = "fleet-quic")] setup.as_deref().context("native setup unavailable")?,
+                                    ).is_err(){
                                         data.as_ref().context("DATA control unavailable")?.disconnected(&crate::fleet::setup_broker::Peer::new(&id,&generation)?);
                                         send(&mut ws,json!({"type":"error","code":"FLEET_DATA_REJECTED","message":"DATA routing declaration rejected; no retry in this approval","fatal":true})).await?;
                                         anyhow::bail!("DATA declaration rejected");
@@ -748,7 +777,7 @@ async fn socket(
                                 #[cfg(feature = "fleet-core")]
                                 Some("fleetSetup")=>{
                                     ensure!(setup_enabled,"native setup not negotiated");
-                                    setup_control::forward(&s,setup.as_ref().context("native setup unavailable")?,&id,&generation,&text)?;
+                                    setup_control::forward(&s,setup.as_ref().context("native setup unavailable")?,data.as_ref(),&id,&generation,&text).await?;
                                 },
                                 Some("pong")=>{ensure!(v["ts"].is_u64(),"invalid pong");seen=Instant::now();},
                                 Some("result")=>{

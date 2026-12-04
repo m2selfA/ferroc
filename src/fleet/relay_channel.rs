@@ -1,7 +1,7 @@
 //! Explicit LOCAL routing approval and bounded opaque relay on the existing
 //! Relay listener/Store. This is not grant issuance, key exchange or decryption.
 use super::{
-    job::{RoutePolicy, ValidatedGrant},
+    job::ValidatedGrant,
     protocol::{Binding, Direction, Frame, Kind, MAX_FRAME, device_digest},
 };
 use crate::relay::{ApiError, Relay, WebResult, bearer, hash};
@@ -188,7 +188,7 @@ impl Route {
     /// an offer can be checked without adopting it.
     fn validate_successor(&self, next: &ValidatedGrant) -> Result<()> {
         ensure!(
-            next.job().route == RoutePolicy::RelayOnly,
+            next.job().route.relay_permitted(),
             "renewal requires relay-only job"
         );
         ensure!(
@@ -334,8 +334,18 @@ struct StateTable {
     pairs: HashMap<Uuid, Arc<Pair>>,
     tickets: HashMap<[u8; 32], (Uuid, usize)>,
     spent: HashSet<[u8; 32]>,
+    directory_history: super::directory_history::History,
     stopped: bool,
 }
+/// Internal read-only lifetime observation for the original DATA pair.
+/// Released means no original pair owner remains; not receipt/peer consumption.
+pub(crate) struct RouteDrain(std::sync::Weak<Pair>);
+impl RouteDrain {
+    pub(crate) fn drained(&self) -> bool {
+        self.0.upgrade().is_none()
+    }
+}
+
 /// Volatile routing registry: at most16 active pairs and64 lifetime approvals.
 /// Creating a new registry is not crypto/session recovery. No auto-TOFU/renewal.
 pub struct FleetRelay {
@@ -357,6 +367,9 @@ impl FleetRelay {
                 pairs: HashMap::new(),
                 tickets: HashMap::new(),
                 spent: HashSet::new(),
+                directory_history: super::directory_history::History::new(
+                    super::directory_history::Domain::Data,
+                ),
                 stopped: false,
             }),
             sockets: Arc::new(Semaphore::new(MAX_PAIRS * 2)),
@@ -372,8 +385,40 @@ impl FleetRelay {
         target: &str,
         ttl: Duration,
     ) -> Result<JoinTickets> {
+        self.approve_local_tracked(g, source, target, ttl)
+            .map(|(tickets, _)| tickets)
+    }
+    pub(crate) fn approve_local_tracked(
+        &self,
+        g: &ValidatedGrant,
+        source: &str,
+        target: &str,
+        ttl: Duration,
+    ) -> Result<(JoinTickets, RouteDrain)> {
+        self.approve_scoped(g, source, target, ttl, None)
+    }
+    pub(crate) fn approve_scoped(
+        &self,
+        g: &ValidatedGrant,
+        source: &str,
+        target: &str,
+        ttl: Duration,
+        directory: Option<&super::directory_history::Member>,
+    ) -> Result<(JoinTickets, RouteDrain)> {
+        self.approve_scoped_capped(g, source, target, ttl, directory, None)
+    }
+
+    pub(crate) fn approve_scoped_capped(
+        &self,
+        g: &ValidatedGrant,
+        source: &str,
+        target: &str,
+        ttl: Duration,
+        directory: Option<&super::directory_history::Member>,
+        cutoff: Option<Instant>,
+    ) -> Result<(JoinTickets, RouteDrain)> {
         ensure!(
-            g.job().route == RoutePolicy::RelayOnly,
+            g.job().route.relay_permitted(),
             "initial relay candidate requires relay-only job"
         );
         ensure!(
@@ -391,10 +436,17 @@ impl FleetRelay {
             .map_err(|_| anyhow::anyhow!("fleet registry poisoned"))?;
         Self::sweep(&mut t);
         ensure!(
-            !t.stopped && t.pairs.len() < MAX_PAIRS && t.spent.len() < MAX_APPROVALS,
+            !t.stopped && t.pairs.len() < MAX_PAIRS,
             "fleet routing closed/capacity exhausted"
         );
         let digest = g.digest();
+        if directory.is_none() {
+            ensure!(
+                !t.directory_history.reserves(&g.grant().job_digest)
+                    && t.spent.len().saturating_sub(t.directory_history.used()) < MAX_APPROVALS,
+                "fleet routing capacity exhausted or directory member required"
+            );
+        }
         ensure!(
             !t.spent.contains(&digest),
             "routing approval replay forbidden"
@@ -406,6 +458,10 @@ impl FleetRelay {
         let (b, br) = mpsc::channel(QUEUE);
         let (joined, _) = watch::channel(0);
         let (closed, _) = watch::channel(false);
+        let now = Instant::now();
+        let until = now.checked_add(ttl).context("routing deadline overflow")?;
+        let until = cutoff.map_or(until, |cap| cap.min(until));
+        ensure!(now < until, "routing cutoff expired");
         let pair = Arc::new(Pair {
             id,
             approval_digest: digest,
@@ -414,9 +470,7 @@ impl FleetRelay {
             presented: Mutex::new(HashMap::new()),
             devices: [source.into(), target.into()],
             tokens: Mutex::new([None, None]),
-            until: Instant::now()
-                .checked_add(ttl)
-                .context("routing deadline overflow")?,
+            until,
             tx: [a, b],
             rx: Mutex::new([Some(ar), Some(br)]),
             forward: ForwardGate::new(),
@@ -425,14 +479,21 @@ impl FleetRelay {
             #[cfg(test)]
             test_events: tokio::sync::broadcast::channel(256).0,
         });
+        if let Some(member) = directory {
+            t.directory_history.admit(member, member.round(), g)?;
+        }
         t.spent.insert(digest);
         t.tickets.insert(ticket_hash(&secret1), (id, 0));
         t.tickets.insert(ticket_hash(&secret2), (id, 1));
+        let drain = RouteDrain(Arc::downgrade(&pair));
         t.pairs.insert(id, pair);
-        Ok(JoinTickets {
-            source: JoinTicket(zeroize::Zeroizing::new(secret1)),
-            target: JoinTicket(zeroize::Zeroizing::new(secret2)),
-        })
+        Ok((
+            JoinTickets {
+                source: JoinTicket(zeroize::Zeroizing::new(secret1)),
+                target: JoinTicket(zeroize::Zeroizing::new(secret2)),
+            },
+            drain,
+        ))
     }
     /// Explicit LOCAL successor approval for this SAME pair. The registry cannot
     /// verify renewal signatures, trusted time or pins; both peers still must
@@ -626,8 +687,34 @@ impl FleetRelay {
         }
     }
     #[cfg(test)]
+    pub(crate) fn test_hold_pair(
+        &self,
+        grant: &ValidatedGrant,
+    ) -> Box<dyn std::any::Any + Send + Sync> {
+        Box::new(
+            self.table
+                .lock()
+                .unwrap()
+                .pairs
+                .values()
+                .find(|p| p.approval_digest == grant.digest())
+                .unwrap()
+                .clone(),
+        )
+    }
+    #[cfg(test)]
     pub(crate) fn test_pair_count(&self) -> usize {
         self.table.lock().unwrap().pairs.len()
+    }
+    #[cfg(all(test, feature = "fleet-quic"))]
+    pub(crate) fn test_pair_until(&self, grant: &ValidatedGrant) -> Option<Instant> {
+        self.table
+            .lock()
+            .unwrap()
+            .pairs
+            .values()
+            .find(|p| p.approval_digest == grant.digest())
+            .map(|p| p.until)
     }
     /// Original approval digest survives binding rotation. Keep replay history.
     pub(crate) fn close_grant(&self, grant: &ValidatedGrant) {

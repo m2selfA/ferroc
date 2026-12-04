@@ -302,6 +302,7 @@ fn task_snapshot(id: Uuid, j: &JobSpec) -> TaskSnapshot {
         peer_reported_coverage_bytes: None,
         peer_reported_committed_bytes: None,
         peer_observation: None,
+        peer_stop_observation: None,
         failure: None,
         remote_cleanup_confirmed: false,
         source_history: None,

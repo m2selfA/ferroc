@@ -7,6 +7,7 @@ use super::{
     sync_plan::{PlannedFile, SyncPlan},
 };
 use anyhow::{Result, ensure};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileState {
@@ -57,10 +58,82 @@ impl RunEntry {
         self.receipt.as_ref()
     }
 }
+/// Caller-owned next step after a directory file failure. This is a
+/// classification, not an automatic retry token or proof that the target is
+/// unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryDisposition {
+    /// No target preparation or DATA admission was reached; a caller may
+    /// construct fresh local approvals and a fresh attempt.
+    FreshApproval,
+    /// Preparation or DATA may have created a stage, receipt, or debt. The
+    /// caller must inspect supported local history/inventory before resending.
+    ReconcileBeforeResend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryFileState {
+    /// The caller has independently established that no target admission or
+    /// DATA write occurred for this exact job.
+    RetryableUnadmitted,
+    /// A matching target/source receipt was accepted; never resend it.
+    Settled,
+    /// Target or peer state is not determined. A batch cannot silently skip or
+    /// resend this file.
+    Unknown,
+    /// A stage, debt, or partial operation requires supported reconciliation.
+    ReconcileRequired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetryFile {
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+    pub original_job_digest: [u8; 32],
+}
+
+/// Pure caller-side selection after an independent state observation. It never
+/// creates a JobSpec, grant, route, task, or retry.
+pub fn select_retry_batch(
+    plan: &SyncPlan,
+    states: &[(String, RetryFileState)],
+) -> Result<Vec<RetryFile>> {
+    ensure!(
+        states.len() == plan.files().len(),
+        "retry state count differs from plan"
+    );
+    let mut seen = BTreeSet::new();
+    let mut selected = Vec::new();
+    for (file, state) in plan.files().iter().zip(states) {
+        ensure!(seen.insert(state.0.as_str()), "duplicate retry state path");
+        ensure!(
+            state.0 == file.path,
+            "retry state order/path differs from plan"
+        );
+        match state.1 {
+            RetryFileState::RetryableUnadmitted => selected.push(RetryFile {
+                path: file.path.clone(),
+                bytes: file.bytes,
+                sha256: file.sha256,
+                original_job_digest: file.job_digest()?,
+            }),
+            RetryFileState::Settled => {}
+            RetryFileState::Unknown => {
+                anyhow::bail!("retry batch refuses unknown state for {}", file.path)
+            }
+            RetryFileState::ReconcileRequired => {
+                anyhow::bail!("retry batch requires reconciliation for {}", file.path)
+            }
+        }
+    }
+    Ok(selected)
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunFailure {
     pub path: String,
     pub reason: String,
+    pub disposition: RetryDisposition,
 }
 
 #[cfg(test)]
@@ -68,7 +141,9 @@ pub struct RunFailure {
 mod tests;
 
 /// Files advance in plan order, one at a time. A failure blocks the whole run
-/// permanently: no skip-ahead, no retry and no revival inside this ledger.
+/// permanently: no skip-ahead, no automatic retry and no revival inside this
+/// ledger. A caller may inspect the failure disposition and construct a fresh,
+/// separately approved attempt only after the indicated reconciliation gate.
 /// ```compile_fail
 /// fn no_sender(l:ferroc::fleet::sync_run::RunLedger){l.send_next().unwrap();}
 /// ```
@@ -108,7 +183,7 @@ impl RunLedger {
         self.entries.len()
     }
     /// Bind the ordered file/job list, not just its length or total bytes.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn validate_plan(&self, plan: &SyncPlan) -> Result<()> {
         ensure!(
             self.entries.len() == plan.files().len(),
@@ -126,7 +201,7 @@ impl RunLedger {
         Ok(())
     }
     /// Never adopt a caller's in-flight owner or revive a stopped ledger.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn driver_next_index(&self) -> Result<Option<usize>> {
         ensure!(
             self.failure.is_none(),
@@ -270,7 +345,14 @@ impl RunLedger {
     }
     /// Terminal for this ledger. The in-flight file becomes Failed and the whole
     /// run stops: retained receipts and bytes are kept, nothing is retried.
+    /// The conservative default requires reconciliation before any resend.
     pub fn fail(&mut self, reason: &str) -> Result<()> {
+        self.fail_with(RetryDisposition::ReconcileBeforeResend, reason)
+    }
+
+    /// Record a failure with an explicit caller-owned retry boundary. This does
+    /// not reopen the ledger or create a new grant/route.
+    pub fn fail_with(&mut self, disposition: RetryDisposition, reason: &str) -> Result<()> {
         let index = self
             .active
             .ok_or_else(|| anyhow::anyhow!("no file in flight to fail"))?;
@@ -283,7 +365,12 @@ impl RunLedger {
         self.failure = Some(RunFailure {
             path,
             reason: reason.to_string(),
+            disposition,
         });
         Ok(())
+    }
+
+    pub fn retry_disposition(&self) -> Option<RetryDisposition> {
+        self.failure.as_ref().map(|failure| failure.disposition)
     }
 }

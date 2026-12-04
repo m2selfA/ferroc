@@ -28,8 +28,10 @@ The resulting observation remains historical, not immutable bytes.
 
 The pure builder copies immutable content intent and uses existing
 `issuance::propose` and `ResumeProposal::build`. Transfer/file/idempotency IDs,
-both sessions, authorization and epoch are fresh. NEW job deadline and grant
-expiry equal the explicit issue time plus selected duration. The old job and
+both sessions, authorization and epoch are fresh. By default the new job
+deadline and grant expiry equal the explicit issue time plus selected duration.
+With `--retain-job-deadline`, the new job instead keeps the original cutoff;
+see [retained-deadline recovery](fleet-source-recovery-retained-deadline.md). The old job and
 its fixed deadline are unchanged: this is an explicitly proposed new job, not
 renewal or automatic retry of the old authorization. Existing auth-v2/suite2
 and resume canonical domains are unchanged.

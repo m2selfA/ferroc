@@ -26,6 +26,7 @@ fn snapshot(id: Uuid) -> TaskSnapshot {
         peer_reported_coverage_bytes: None,
         peer_reported_committed_bytes: None,
         peer_observation: None,
+        peer_stop_observation: None,
         failure: None,
         remote_cleanup_confirmed: false,
         source_history: None,
@@ -347,6 +348,259 @@ fn recovery_generation_after_unfinished_start_is_atomically_handed_off() {
 }
 
 #[test]
+fn recovery_write_ignored_insert_rolls_back_previous_generation() {
+    let (_root, path) = db_fixture();
+    let lineage = Uuid::new_v4();
+    let first = recovery_input(lineage, 1);
+    let journal = SourceTaskJournal::open(&path).unwrap();
+    let before = journal.begin_recovery(&first).unwrap();
+    let mut second = recovery_input(lineage, 2);
+    second.old_job_digest = first.new_job_digest;
+    {
+        let db = journal.db.lock().unwrap();
+        db.connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER ignore_successor BEFORE INSERT ON ferroc_source_recoveries_v1
+             WHEN NEW.generation=2 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+    }
+    assert!(journal.begin_recovery(&second).is_err());
+    assert_eq!(journal.get_recovery(lineage, 1).unwrap(), Some(before));
+    assert!(journal.get_recovery(lineage, 2).unwrap().is_none());
+}
+
+#[test]
+fn recovery_write_silent_removal_cannot_report_started() {
+    let (_root, path) = db_fixture();
+    let journal = SourceTaskJournal::open(&path).unwrap();
+    let input = recovery_input(Uuid::new_v4(), 1);
+    {
+        let db = journal.db.lock().unwrap();
+        db.connection.execute_batch(
+            "CREATE TEMP TRIGGER remove_inserted AFTER INSERT ON ferroc_source_recoveries_v1
+             BEGIN DELETE FROM ferroc_source_recoveries_v1 WHERE lineage_id=NEW.lineage_id AND generation=NEW.generation; END;",
+        ).unwrap();
+    }
+    assert!(journal.begin_recovery(&input).is_err());
+    assert!(journal.get_recovery(input.lineage_id, 1).unwrap().is_none());
+}
+
+#[test]
+fn recovery_write_successor_rewrite_of_predecessor_rolls_back_both() {
+    let (_root, path) = db_fixture();
+    let lineage = Uuid::new_v4();
+    let first = recovery_input(lineage, 1);
+    let journal = SourceTaskJournal::open(&path).unwrap();
+    let before = journal.begin_recovery(&first).unwrap();
+    let mut second = recovery_input(lineage, 2);
+    second.old_job_digest = first.new_job_digest;
+    {
+        let db = journal.db.lock().unwrap();
+        db.connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER rewrite_previous AFTER INSERT ON ferroc_source_recoveries_v1
+             WHEN NEW.generation=2 BEGIN UPDATE ferroc_source_recoveries_v1 SET revision=91
+             WHERE lineage_id=NEW.lineage_id AND generation=1; END;",
+            )
+            .unwrap();
+    }
+    assert!(journal.begin_recovery(&second).is_err());
+    assert_eq!(journal.get_recovery(lineage, 1).unwrap(), Some(before));
+    assert!(journal.get_recovery(lineage, 2).unwrap().is_none());
+}
+
+#[test]
+fn recovery_write_rewritten_terminal_rolls_back() {
+    let (_root, path) = db_fixture();
+    let journal = SourceTaskJournal::open(&path).unwrap();
+    let input = recovery_input(Uuid::new_v4(), 1);
+    let started = journal.begin_recovery(&input).unwrap();
+    {
+        let db = journal.db.lock().unwrap();
+        db.connection.execute_batch(
+            "CREATE TEMP TRIGGER rewrite_terminal AFTER UPDATE ON ferroc_source_recoveries_v1
+             WHEN NEW.revision=2 BEGIN UPDATE ferroc_source_recoveries_v1 SET body_sha256=zeroblob(32)
+             WHERE lineage_id=NEW.lineage_id AND generation=NEW.generation; END;",
+        ).unwrap();
+    }
+    assert!(
+        journal
+            .finish_recovery(&input, SourceRecoveryPhase::Interrupted)
+            .is_err()
+    );
+    assert_eq!(
+        journal.get_recovery(input.lineage_id, 1).unwrap(),
+        Some(started)
+    );
+}
+
+fn unrelated_recovery() -> SourceRecoveryInput {
+    let mut input = recovery_input(Uuid::new_v4(), 1);
+    input.old_transfer_id = Uuid::new_v4();
+    input.old_file_id = Uuid::new_v4();
+    input.new_transfer_id = Uuid::new_v4();
+    input.new_file_id = Uuid::new_v4();
+    input.old_job_digest = Sha256::digest(input.old_transfer_id.as_bytes()).into();
+    input.new_job_digest = Sha256::digest(input.new_transfer_id.as_bytes()).into();
+    input
+}
+
+#[test]
+fn recovery_identity_old_job_cannot_start_another_lineage_after_reopen() {
+    let (_root, path) = db_fixture();
+    let first = unrelated_recovery();
+    let db = SourceTaskJournal::open(&path).unwrap();
+    db.begin_recovery(&first).unwrap();
+    drop(db);
+    let before = source_sql(&path);
+    let mut replay = unrelated_recovery();
+    // Fresh successor and a different condition still share one old job.
+    replay.old_job_digest = first.old_job_digest;
+    replay.condition_digest = [99; 32];
+    let db = SourceTaskJournal::open(&path).unwrap();
+    assert!(db.check_recovery_start(&replay).is_err());
+    assert!(db.begin_recovery(&replay).is_err());
+    drop(db);
+    assert_eq!(source_sql(&path), before);
+}
+
+#[test]
+fn recovery_identity_new_job_key_cannot_cross_lineages_even_with_different_digest() {
+    let (_root, path) = db_fixture();
+    let first = unrelated_recovery();
+    let db = SourceTaskJournal::open(&path).unwrap();
+    db.begin_recovery(&first).unwrap();
+    db.finish_recovery(&first, SourceRecoveryPhase::Interrupted)
+        .unwrap();
+    let mut alias = unrelated_recovery();
+    alias.new_transfer_id = first.new_transfer_id;
+    alias.new_file_id = first.new_file_id;
+    let before = source_sql(&path);
+    assert!(db.begin_recovery(&alias).is_err());
+    assert_eq!(source_sql(&path), before);
+    // Same idempotency string and one shared key component are not a job match.
+    alias.new_file_id = Uuid::new_v4();
+    db.begin_recovery(&alias).unwrap();
+}
+
+#[test]
+fn recovery_identity_bootstrap_cannot_alias_an_existing_job() {
+    let (_root, path) = db_fixture();
+    let first = unrelated_recovery();
+    let db = SourceTaskJournal::open(&path).unwrap();
+    db.begin_recovery(&first).unwrap();
+    drop(db);
+    let before = source_sql(&path);
+    let mut alias = unrelated_recovery();
+    // The candidate's predecessor is another lineage's successor.
+    alias.old_transfer_id = first.new_transfer_id;
+    alias.old_file_id = first.new_file_id;
+    assert!(preview_initial_source_recovery(&path, &alias).is_err());
+    assert_eq!(source_sql(&path), before);
+}
+
+#[test]
+fn recovery_identity_next_generation_cannot_reuse_an_ancestor() {
+    let (_root, path) = db_fixture();
+    let db = SourceTaskJournal::open(&path).unwrap();
+    let first = recovery_input(Uuid::new_v4(), 1);
+    db.begin_recovery(&first).unwrap();
+    let mut second = recovery_input(first.lineage_id, 2);
+    second.old_job_digest = first.new_job_digest;
+    db.begin_recovery(&second).unwrap();
+    let mut third = recovery_input(first.lineage_id, 3);
+    third.old_job_digest = second.new_job_digest;
+    let before = source_sql(&path);
+    third.new_job_digest = first.old_job_digest;
+    assert!(db.begin_recovery(&third).is_err());
+    assert_eq!(source_sql(&path), before);
+    third.new_job_digest = [43; 32];
+    db.begin_recovery(&third).unwrap();
+}
+#[test]
+fn recovery_identity_capacity_refuses_new_work_but_allows_close() {
+    let (_root, path) = db_fixture();
+    let journal = SourceTaskJournal::open(&path).unwrap();
+    {
+        let mut db = journal.db.lock().unwrap();
+        let tx = db.connection.transaction().unwrap();
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO ferroc_source_recoveries_v1(lineage_id,generation,revision,body,body_sha256)
+                 VALUES(?1,1,1,?2,?3)",
+            ).unwrap();
+            for _ in 0..MAX_RECOVERY_ROWS - 1 {
+                let input = unrelated_recovery();
+                let (_, body, hash) =
+                    SourceTaskJournal::recovery_body(&input, SourceRecoveryPhase::Interrupted, 1)
+                        .unwrap();
+                insert
+                    .execute(rusqlite::params![
+                        input.lineage_id.as_bytes().as_slice(),
+                        body,
+                        hash.as_slice()
+                    ])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    let last = unrelated_recovery();
+    journal.begin_recovery(&last).unwrap();
+    let extra = unrelated_recovery();
+    for failure in [
+        journal.check_recovery_start(&extra).unwrap_err(),
+        journal.begin_recovery(&extra).unwrap_err(),
+    ] {
+        assert!(
+            failure.to_string().contains("capacity exhausted"),
+            "{failure:#}"
+        );
+    }
+    assert!(journal.get_recovery(extra.lineage_id, 1).unwrap().is_none());
+    journal
+        .finish_recovery(&last, SourceRecoveryPhase::Interrupted)
+        .unwrap();
+    let db = journal.db.lock().unwrap();
+    let count: i64 = db
+        .connection
+        .query_row(
+            "SELECT count(*) FROM ferroc_source_recoveries_v1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, MAX_RECOVERY_ROWS);
+}
+
+#[test]
+fn recovery_identity_corrupt_history_is_not_an_empty_match_set() {
+    for (column, replacement) in [("body", "zeroblob(32769)"), ("body_sha256", "zeroblob(32)")] {
+        let (_root, path) = db_fixture();
+        let journal = SourceTaskJournal::open(&path).unwrap();
+        let old = unrelated_recovery();
+        journal.begin_recovery(&old).unwrap();
+        {
+            let db = journal.db.lock().unwrap();
+            db.connection
+                .execute(
+                    &format!("UPDATE ferroc_source_recoveries_v1 SET {column}={replacement}"),
+                    [],
+                )
+                .unwrap();
+        }
+        drop(journal);
+        let before = source_sql(&path);
+        let unrelated = unrelated_recovery();
+        assert!(preview_initial_source_recovery(&path, &unrelated).is_err());
+        let reopened = SourceTaskJournal::open(&path).unwrap();
+        assert!(reopened.begin_recovery(&unrelated).is_err());
+        drop(reopened);
+        assert_eq!(source_sql(&path), before);
+    }
+}
+#[test]
 fn recovery_lineage_tampering_is_not_read_as_a_new_generation() {
     let (_root, path) = db_fixture();
     let journal = SourceTaskJournal::open(&path).unwrap();
@@ -405,6 +659,149 @@ fn source_sql(path: &std::path::Path) -> String {
         .unwrap(),
         rows
     )
+}
+
+#[test]
+fn bound_stop_blocks_successor_after_reopen_but_interruption_does_not() {
+    for phase in [
+        SourceRecoveryPhase::PeerReportedStoppedRetained,
+        SourceRecoveryPhase::Interrupted,
+    ] {
+        let (_t, path) = db_fixture();
+        let lineage = Uuid::new_v4();
+        let mut first = recovery_input(lineage, 1);
+        first.new_idempotency_key = format!("resume-op-v1:{}:1", lineage.simple());
+        let mut next = recovery_input(lineage, 2);
+        next.old_idempotency_key = first.new_idempotency_key.clone();
+        next.old_job_digest = first.new_job_digest;
+        next.new_idempotency_key = format!("resume-op-v1:{}:2", lineage.simple());
+        let db = SourceTaskJournal::open(&path).unwrap();
+        db.begin_recovery(&first).unwrap();
+        let terminal = db.finish_recovery(&first, phase).unwrap();
+        drop(db);
+        let selection = select_existing_recovery_generation(&path, &selection_request(&first));
+        let db = SourceTaskJournal::open(&path).unwrap();
+        if phase == SourceRecoveryPhase::PeerReportedStoppedRetained {
+            for error in [
+                selection.unwrap_err(),
+                db.check_recovery_start(&next).unwrap_err(),
+                db.begin_recovery(&next).unwrap_err(),
+            ] {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("lineage stopped with retained stage"),
+                    "{error:#}"
+                );
+            }
+            assert!(db.get_recovery(lineage, 2).unwrap().is_none());
+        } else {
+            assert_eq!(selection.unwrap().next_generation, 2);
+            db.check_recovery_start(&next).unwrap();
+            db.begin_recovery(&next).unwrap();
+        }
+        assert_eq!(db.get_recovery(lineage, 1).unwrap(), Some(terminal));
+        let manual = recovery_input(Uuid::new_v4(), 1);
+        let err = db
+            .finish_recovery(&manual, SourceRecoveryPhase::PeerReportedStoppedRetained)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requires a bound recovery operation")
+        );
+    }
+}
+
+#[test]
+fn bound_local_cancel_persists_blocks_successor_and_allows_authenticated_peer_upgrade() {
+    let (_t, path) = db_fixture();
+    let lineage = Uuid::new_v4();
+    let mut first = recovery_input(lineage, 1);
+    first.new_idempotency_key = format!("resume-op-v1:{}:1", lineage.simple());
+    let mut second = recovery_input(lineage, 2);
+    second.old_idempotency_key = first.new_idempotency_key.clone();
+    second.old_job_digest = first.new_job_digest;
+    second.new_idempotency_key = format!("resume-op-v1:{}:2", lineage.simple());
+    let db = SourceTaskJournal::open(&path).unwrap();
+    // Pre-start cancel reserves generation 1 as CancelledLocally.
+    let cancelled = db.record_local_cancel(&first).unwrap().unwrap();
+    assert_eq!(cancelled.phase, SourceRecoveryPhase::CancelledLocally);
+    assert_eq!(cancelled.revision, 1);
+    assert!(db.record_local_cancel(&first).unwrap().is_none());
+    drop(db);
+    let sel = select_existing_recovery_generation(&path, &selection_request(&first)).unwrap_err();
+    assert!(
+        sel.to_string().contains("lineage cancelled locally"),
+        "{sel:#}"
+    );
+    let db = SourceTaskJournal::open(&path).unwrap();
+    assert!(db.begin_recovery(&first).is_err());
+    assert!(
+        db.check_recovery_start(&second)
+            .unwrap_err()
+            .to_string()
+            .contains("lineage cancelled locally")
+    );
+    assert!(
+        db.begin_recovery(&second)
+            .unwrap_err()
+            .to_string()
+            .contains("lineage cancelled locally")
+    );
+    // Interrupted never weakens CancelledLocally.
+    assert!(
+        db.finish_recovery(&first, SourceRecoveryPhase::Interrupted)
+            .is_err()
+    );
+    // Authenticated peer stop from the same generation may supersede local cancel intent.
+    let stopped = db
+        .finish_recovery(&first, SourceRecoveryPhase::PeerReportedStoppedRetained)
+        .unwrap();
+    assert_eq!(
+        stopped.phase,
+        SourceRecoveryPhase::PeerReportedStoppedRetained
+    );
+    assert_eq!(stopped.revision, 2);
+    assert!(db.record_local_cancel(&first).unwrap().is_none());
+    assert_eq!(db.get_recovery(lineage, 1).unwrap(), Some(stopped));
+    // Unbound manual recovery cannot record CancelledLocally.
+    let manual = recovery_input(Uuid::new_v4(), 1);
+    assert!(
+        db.record_local_cancel(&manual)
+            .unwrap_err()
+            .to_string()
+            .contains("requires a bound recovery operation")
+    );
+}
+
+#[test]
+fn bound_local_cancel_of_started_row_allows_completed_upgrade_and_closes_prior_started_handoff() {
+    let (_t, path) = db_fixture();
+    let lineage = Uuid::new_v4();
+    let mut g1 = recovery_input(lineage, 1);
+    g1.new_idempotency_key = format!("resume-op-v1:{}:1", lineage.simple());
+    let mut g2 = recovery_input(lineage, 2);
+    g2.old_idempotency_key = g1.new_idempotency_key.clone();
+    g2.old_job_digest = g1.new_job_digest;
+    g2.new_idempotency_key = format!("resume-op-v1:{}:2", lineage.simple());
+    let db = SourceTaskJournal::open(&path).unwrap();
+    db.begin_recovery(&g1).unwrap();
+    // Cancelling generation 2 before begin_recovery closes prior Started gen 1 as Interrupted.
+    let cancelled = db.record_local_cancel(&g2).unwrap().unwrap();
+    assert_eq!(cancelled.phase, SourceRecoveryPhase::CancelledLocally);
+    assert_eq!(cancelled.revision, 1);
+    assert_eq!(
+        db.get_recovery(lineage, 1).unwrap().unwrap().phase,
+        SourceRecoveryPhase::Interrupted
+    );
+    // An authenticated peer completion from the same run still supersedes CancelledLocally.
+    let completed = db
+        .finish_recovery(&g2, SourceRecoveryPhase::PeerReportedCompleted)
+        .unwrap();
+    assert_eq!(completed.phase, SourceRecoveryPhase::PeerReportedCompleted);
+    assert_eq!(completed.revision, 2);
+    assert!(db.record_local_cancel(&g2).unwrap().is_none());
+    assert_eq!(db.get_recovery(lineage, 2).unwrap(), Some(completed));
 }
 #[test]
 fn selection_reads_started_without_handoff_and_sqlite_connection_is_really_readonly() {

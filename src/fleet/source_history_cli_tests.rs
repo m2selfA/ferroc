@@ -83,7 +83,9 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Uuid, Runtime) {
 fn args(db: &Path, selection: &Path, lineage: Uuid) -> SourceHistoryArgs {
     SourceHistoryArgs {
         db: db.into(),
-        selection: selection.into(),
+        selection: Some(selection.into()),
+        proposal: None,
+        bootstrap: false,
         lineage_id: lineage,
         max_generations: 64,
     }

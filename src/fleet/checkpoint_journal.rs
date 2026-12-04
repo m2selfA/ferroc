@@ -168,7 +168,7 @@ impl Journal<'_> {
                 && a.database_id()==Some(fence.database_id()) && a.database_parent_id()==Some(fence.database_parent_id()?.as_str()),"retained owner/domain mismatch");
             bound_to_job(&binding,s.job())?;
             let state=RetainedStageState { version:1,owner:fence.owner,allocation:a.id(),file_id:a.file_id().context("retained file id missing")?.into(),parent_id:a.parent_id().into(),binding,enabled_revision:revision.checked_add(1).context("retained revision overflow")?,checkpoint:None,migration:None,migration_history:Vec::new() };
-            ensure!(c.execute("UPDATE ferroc_fleet_meta SET version=CASE WHEN version=13 THEN 13 ELSE 12 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13)",[])?==1,"retained schema marker failed");
+            ensure!(c.execute("UPDATE ferroc_fleet_meta SET version=CASE WHEN version IN(13,14) THEN version ELSE 12 END WHERE version IN(1,2,3,4,5,6,7,8,9,10,11,12,13,14)",[])?==1,"retained schema marker failed");
             s.retained=Some(Box::new(state));Ok(())
         })
     }
@@ -207,7 +207,7 @@ impl Journal<'_> {
             );
             ensure!(
                 c.execute(
-                    "UPDATE ferroc_fleet_meta SET version=version WHERE version IN(12,13)",
+                    "UPDATE ferroc_fleet_meta SET version=version WHERE version IN(12,13,14)",
                     []
                 )? == 1,
                 "checkpoint format requires schema12"

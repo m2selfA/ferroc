@@ -3,7 +3,7 @@
 //! identity, peer trust, transfer policy, role clock or activation state.
 use super::{
     identity::{IdentityStore, PeerEndpoint},
-    job::{LeaseProfile, RoutePolicy, ValidatedGrant},
+    job::{LeaseProfile, ValidatedGrant},
     protocol::Direction,
     setup_agent::{ConfiguredSetupPeer, LocalSetupApproval},
     setup_config::{ProvisionedRound, RoleFile, TransferPlan},
@@ -57,6 +57,15 @@ struct Entry {
     round: Arc<ProvisionedRound>,
     mode: Mode,
 }
+impl Entry {
+    fn spend(&mut self) {
+        self.mode = Mode::Spent;
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(binding) = &self.round.directory {
+            binding.close();
+        }
+    }
+}
 struct Session {
     scope: Uuid,
     origin: String,
@@ -64,6 +73,7 @@ struct Session {
     stop: watch::Sender<bool>,
 }
 struct State {
+    directory_history: super::directory_history::History,
     closed: bool,
     runtime: Option<Weak<Runtime>>,
     session: Option<Session>,
@@ -99,6 +109,10 @@ impl LocalActivation {
         let origin = registry.pending(runtime, self.scope, &self.round)?;
         let local = registry.local(&self.round)?;
         validate_local(runtime, &local, self.round.role, &origin)?;
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(directory) = &self.round.directory {
+            directory.check_under_gate(runtime, &self.round.proposal, self.round.role)?;
+        }
         Ok(local)
     }
     /// Caller holds this Runtime's registry -> real filesystem gate.
@@ -167,6 +181,9 @@ impl LocalRoundRegistry {
         rounds: Vec<ProvisionedRound>,
     ) -> Result<Arc<Self>> {
         let mut state = State {
+            directory_history: super::directory_history::History::new(
+                super::directory_history::Domain::LocalRound,
+            ),
             closed: false,
             runtime: None,
             session: None,
@@ -347,13 +364,16 @@ impl LocalRoundRegistry {
         role: RoleFile,
         proposal: ValidatedGrant,
         clock: ApprovedLocalClock,
+        #[cfg(any(windows, target_os = "linux"))] directory: Option<
+            Arc<super::directory_apply::DirectoryRoundBinding>,
+        >,
     ) -> Result<LocalRoundAdmission> {
         ensure!(!id.is_nil(), "nil local round id");
         ensure!(
             self.data_routes
                 && proposal.lease_profile() == LeaseProfile::SingleOwner
                 && self.peer.profile == LeaseProfile::SingleOwner
-                && proposal.job().route == RoutePolicy::RelayOnly,
+                && proposal.job().route.relay_permitted(),
             "fresh native rounds require single-owner relay DATA configuration"
         );
         let plan = self
@@ -421,6 +441,8 @@ impl LocalRoundRegistry {
             recovery: None,
             clock: Some(Arc::new(clock)),
             dynamic: true,
+            #[cfg(any(windows, target_os = "linux"))]
+            directory,
         });
         let local = self.local(&round)?;
         validate_local(runtime, &local, role, &origin)?;
@@ -441,7 +463,21 @@ impl LocalRoundRegistry {
             let job = round.proposal.job().digest()?;
             let grant = round.proposal.digest();
             let epoch = (binding.authorization_id, binding.key_epoch);
-            ensure!(state.entries.len() < HISTORY, "local round history full");
+            #[cfg(any(windows, target_os = "linux"))]
+            let member = round.directory.as_ref().map(|b| b.member());
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let member: Option<&super::directory_history::Member> = None;
+            if member.is_none() {
+                ensure!(
+                    !state.directory_history.reserves(&job)
+                        && state
+                            .entries
+                            .len()
+                            .saturating_sub(state.directory_history.used())
+                            < HISTORY,
+                    "local round history full or directory job needs parent"
+                );
+            }
             ensure!(
                 !state.entries.contains_key(&id)
                     && !state.jobs.contains(&job)
@@ -449,6 +485,19 @@ impl LocalRoundRegistry {
                     && !state.bindings.contains(&epoch),
                 "local round id/job/grant/binding spent"
             );
+            if let Some(member) = member {
+                if let Some(previous) = state.directory_history.previous(member) {
+                    let e = state
+                        .entries
+                        .get(&previous)
+                        .context("directory previous local round missing")?;
+                    ensure!(
+                        matches!(e.mode,Mode::Active(s,_) if s==scope),
+                        "directory previous activation failed or scope retired"
+                    );
+                }
+                state.directory_history.admit(member, id, &round.proposal)?;
+            }
             state.jobs.insert(job);
             state.grants.insert(grant);
             state.bindings.insert(epoch);
@@ -531,7 +580,7 @@ impl LocalRoundRegistry {
             "local activation changed"
         );
         if !current {
-            entry.mode = Mode::Spent;
+            entry.spend();
             anyhow::bail!("local activation connection stopped");
         }
         match result {
@@ -541,14 +590,14 @@ impl LocalRoundRegistry {
                     RoleFile::Target => LocalRoundActivation::TargetArmed,
                 };
                 if value != expected {
-                    entry.mode = Mode::Spent;
+                    entry.spend();
                     anyhow::bail!("local activation role mismatch");
                 }
                 entry.mode = Mode::Active(scope, value);
                 Ok(value)
             }
             Err(e) => {
-                entry.mode = Mode::Spent;
+                entry.spend();
                 Err(e)
             }
         }
@@ -558,7 +607,7 @@ impl LocalRoundRegistry {
             && let Some(entry) = state.entries.get_mut(&id)
             && matches!(entry.mode,Mode::Pending(s) if s==scope)
         {
-            entry.mode = Mode::Spent;
+            entry.spend();
         }
     }
     fn end_session(&self, scope: Uuid) {
@@ -570,7 +619,7 @@ impl LocalRoundRegistry {
             }
             for entry in state.entries.values_mut() {
                 if matches!(entry.mode,Mode::Pending(s)|Mode::Active(s,_) if s==scope) {
-                    entry.mode = Mode::Spent;
+                    entry.spend();
                 }
             }
         }
@@ -586,7 +635,7 @@ impl LocalRoundRegistry {
         }
         for entry in state.entries.values_mut() {
             if entry.round.dynamic {
-                entry.mode = Mode::Spent;
+                entry.spend();
             }
         }
         Ok(())

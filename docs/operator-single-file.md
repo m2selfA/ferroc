@@ -41,6 +41,8 @@ The displayed command uses direct networking deliberately; select the existing p
 
 For MCP, a returned task ID is only registration. Poll `transfer_get` and require the matching job and authenticated peer receipt; cancellation never confirms remote cleanup. For stock automation, retain both `fleetTransferCompletion` events. Compare complete receipt ID/size/SHA/parentDurability, target historical SQLite receipt, and actual target size/SHA. The native two-host case also independently checked MCP job digest and the target's file object identity. A target-local completion can exist even when the source lacks the final ACK; preserve that asymmetry.
 
+For residual stage/debt and capacity-full cases, follow the [local storage recovery procedure](operator-storage-recovery.md).
+
 Stop only the controlled test/client processes after observing their real state. Release the host fence before an external inventory command. `fleet-inventory` is read-only and may confirm Completed/zero live debt; it cannot manufacture remote completion or release unobserved allocations. GUI Quit uses the normal native drain path. Deliberately terminated stock agents are not normal-exit evidence.
 
 If the job expired, setup round retired, local trust changed or a role was not approved, do not retry the old owner or silently regenerate one side. Retain logs/rows and prepare a new, explicitly approved proposal. Existing target files require an independently approved replace path; there is no fallback overwrite. This bounded manual workflow does not include unattended provisioning, remote approval endpoints, automatic recovery or directory apply.

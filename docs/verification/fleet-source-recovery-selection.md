@@ -3,8 +3,9 @@
 Development increment2026-11-19. `fleet-source-history` observes the existing
 SOURCE recovery journal under the same native fence. For one explicitly chosen
 lineage and a descriptive oldJob/checkpoint input, it validates the bounded
-history and proposes `nextGeneration`. It does not choose an unknown lineage,
-bootstrap a missing one, approve a job or perform recovery.
+history and proposes `nextGeneration`. The default path does not discover a
+lineage or bootstrap one. For an explicit first-generation proposal review, see
+[source bootstrap](fleet-source-recovery-bootstrap.md). Neither path approves a job.
 
 ## Operator contract
 
@@ -46,8 +47,8 @@ nextGeneration and ordered history digest. The digest is an integrity summary,
 not a signature or bearer capability. Output copied elsewhere does not keep a
 fence or authorize a later start.
 
-First generation still uses explicit operator bootstrap. For later generations,
-the selected integer may be used in the existing target `--propose-next`
+First generation uses explicit operator input, with an optional source review.
+For later generations the selected integer may be used in the target `--propose-next`
 preparation. That target still performs original-object readback. Source and
 target separately approve the new exact configuration; MCP preflight and the
 actual BOTH-proof owner path recheck current source history before beginning.

@@ -98,6 +98,12 @@ def path_equal(a, b):
     return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
 
 
+def verification_package(metadata, root):
+    own = [p for p in metadata['packages'] if path_equal(p['manifest_path'], root / 'Cargo.toml')]
+    require(len(own) == 1, 'metadata package missing or ambiguous')
+    require(isinstance(own[0]['features'], dict), 'invalid metadata feature set')
+    return own[0]
+
 def cargo_artifacts(text, root, target_dir, target, test, release, features):
     rows = [json.loads(line) for line in text.splitlines() if line]
     end = [r for r in rows if r.get('reason') == 'build-finished']
@@ -267,11 +273,15 @@ def verify(root, out, target, release, build_budget, test_budget):
     recipes = plan(root, out, target, release)
     built = {}
     results = []
+    own = None
     for name, command in recipes:
         stage = runner.command(name, command, build_budget)
+        if name == 'metadata':
+            own = verification_package(load_json(stage / 'stdout.log'), root)
         if name in ['all-cli', 'all-tests', 'default-cli', 'default-tests']:
             all_features = name.startswith('all-')
-            features = ['default', 'gui', 'fleet-core'] if all_features else []
+            require(own is not None, 'Cargo metadata must precede artifacts')
+            features = own['features'] if all_features else []
             artifacts = cargo_artifacts((stage / 'stdout.log').read_text(encoding='utf-8'), root,
                                         out / ('target-all' if all_features else 'target-default'), target,
                                         name.endswith('tests'), release, features)
@@ -282,10 +292,7 @@ def verify(root, out, target, release, build_budget, test_budget):
             cli_artifacts = built['all-cli' if all_features else 'default-cli']
             require(len(cli_artifacts) == 1 and cli_artifacts[0]['key'] == 'bin:ferroc', 'unique actual CLI required')
             if all_features:
-                metadata = load_json(out / 'metadata/stdout.log')
-                own = [p for p in metadata['packages'] if path_equal(p['manifest_path'], root / 'Cargo.toml')]
-                require(len(own) == 1, 'metadata package missing')
-                expected = {':'.join(t['kind']) + ':' + t['name'] for t in own[0]['targets'] if t['test']}
+                expected = {':'.join(t['kind']) + ':' + t['name'] for t in own['targets'] if t['test']}
                 require({a['key'] for a in artifacts} == expected, 'Cargo did not build every declared test target')
             else:
                 require([a['key'] for a in artifacts] == ['test:fleet_feature_gate'], 'default gate artifact mismatch')

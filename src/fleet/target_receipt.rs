@@ -135,6 +135,7 @@ impl<'h, 'r> RenamedCandidate<'h, 'r> {
                     "target receipt final object/size changed"
                 );
                 self.inner.inner.inner.records.receive_admission()?;
+                self.inner.verify_mtime()?;
                 let binding = self
                     .inner
                     .inner
@@ -154,6 +155,7 @@ impl<'h, 'r> RenamedCandidate<'h, 'r> {
             })?;
             after_sql(&mut self)?;
             check(&mut self)?;
+            self.inner.verify_mtime()?;
             ensure!(
                 self.inner.inner.inner.file.metadata()?.len() == total,
                 "target receipt final size changed"

@@ -10,6 +10,9 @@ mod intent_tests;
 #[cfg(target_os = "linux")]
 #[path = "linux_receiver_tests.rs"]
 mod linux_receiver_tests;
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "commit_mtime_tests.rs"]
+mod mtime_tests;
 #[path = "prefix_observation_tests.rs"]
 mod prefix_observation_tests;
 #[cfg(windows)]
@@ -23,6 +26,8 @@ mod resume_journal_tests;
 mod resume_receiver_tests;
 #[path = "retained_checkpoint_tests.rs"]
 mod retained_checkpoint_tests;
+#[path = "receive_stop_tests.rs"]
+mod stop_tests;
 use crate::{
     config::Policy,
     fleet::{
@@ -183,6 +188,83 @@ fn open<'h, 'r>(
     let (source, target) = Offer::new(path, data, 0).pair();
     (source, h.admit_receiver(target).unwrap())
 }
+#[cfg(windows)]
+#[test]
+fn authenticated_data_residue_with_checkpoint_is_disposed_without_losing_history() {
+    use crate::fleet::{discard_received::ReceivedDisposalApproval, fence::OwnerFence};
+    for length in [0, 3, 131073] {
+        let (_temp, path, runtime) = fixture();
+        let host = runtime
+            .open_fleet_host(&path, InventoryLimits::default())
+            .unwrap();
+        let data = vec![0x51; length];
+        let (mut source, mut receiver) = open(&host, &path, &data);
+        receiver.enable_retained_checkpoints().unwrap();
+        let mut offset = 0;
+        for chunk in data.chunks(65536) {
+            receiver
+                .write_record(&source.seal_data(offset, chunk).unwrap())
+                .unwrap();
+            offset += chunk.len() as u64;
+        }
+        let checkpoint = receiver.capture_retained_checkpoint().unwrap();
+        let key = JobKey::from_job(receiver.snapshot().job());
+        let stage = receiver.snapshot().stage().unwrap().path().to_owned();
+        drop(receiver);
+        host.close().unwrap();
+        let mut db = OwnerFence::acquire(&path)
+            .unwrap()
+            .open_connection()
+            .unwrap();
+        let before = db.journal().unwrap().get(&key).unwrap().unwrap();
+        assert_eq!(before.received(), length as u64);
+        assert_eq!(
+            before.retained_stage().unwrap().checkpoint(),
+            Some(&checkpoint)
+        );
+        let mut policy = Policy::new(vec![path.parent().unwrap().to_owned()], false).unwrap();
+        policy.allow_transfers = false;
+        let approval = ReceivedDisposalApproval {
+            stopped_owner: before.owner(),
+            expected_revision: before.revision(),
+            file_id: before
+                .stage()
+                .unwrap()
+                .allocation()
+                .unwrap()
+                .file_id()
+                .unwrap()
+                .into(),
+            bytes: length as u64,
+            sha256: Sha256::digest(&data).into(),
+            intent: None,
+            confirm_absent: false,
+        };
+        let done = db
+            .dispose_received_stage(&key, &policy, Default::default(), approval)
+            .unwrap();
+        assert_eq!(done.received(), before.received());
+        assert_eq!(done.retained_stage(), before.retained_stage());
+        assert_eq!(done.disposal_origin(), before.stage());
+        assert!(done.stage().is_none());
+        assert!(!stage.exists());
+        assert!(done.receipt().is_none());
+        assert!(done.absence_release().is_none());
+        assert_eq!(done.phase(), Phase::Cancelled);
+        assert_eq!(
+            db.inventory(
+                &policy,
+                &[path.parent().unwrap().to_owned()],
+                Default::default(),
+                InventoryLimits::default()
+            )
+            .unwrap()
+            .recorded_usage(),
+            (0, 0)
+        );
+    }
+}
+
 fn schema(path: &Path) -> i64 {
     rusqlite::Connection::open(path)
         .unwrap()

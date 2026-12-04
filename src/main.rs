@@ -94,6 +94,10 @@ enum Commands {
         #[cfg(feature = "fleet-core")]
         #[arg(long, requires = "fleet_setup")]
         fleet_data_config: Option<PathBuf>,
+        /// LOCAL fixed directory catalog routing approval, not file or grant authority.
+        #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+        #[arg(long, requires = "fleet_setup", conflicts_with = "fleet_data_config")]
+        fleet_directory_routes: Option<PathBuf>,
         /// Explicit history-query forwarding on this same relay/listener.
         #[cfg(feature = "fleet-core")]
         #[arg(long)]
@@ -138,6 +142,22 @@ enum Commands {
         #[cfg(feature = "fleet-core")]
         #[arg(long, env = "FERROC_FLEET_SETUP")]
         fleet_setup: Option<PathBuf>,
+        /// LOCAL approved read-only directory aliases; no remote path selection.
+        #[cfg(feature = "fleet-core")]
+        #[arg(long, conflicts_with = "fleet_setup")]
+        fleet_directory_config: Option<PathBuf>,
+        /// LOCAL directory target confirmation file. Existing setup trust is required.
+        #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+        #[arg(
+            long,
+            requires = "fleet_setup",
+            conflicts_with = "fleet_directory_config"
+        )]
+        fleet_directory_target: Option<PathBuf>,
+        /// Start one locally approved directory source run; Ctrl+C requests stop.
+        #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+        #[arg(long, requires = "fleet_setup", conflicts_with_all = ["fleet_directory_target", "fleet_directory_config"])]
+        fleet_directory_source: Option<PathBuf>,
     },
 }
 
@@ -148,7 +168,7 @@ async fn run_agent(
     once: bool,
     #[cfg(feature = "fleet-core")] fleet_setup: Option<PathBuf>,
     _history_stop: tokio::sync::watch::Receiver<bool>,
-    _history_retry_active: &std::sync::atomic::AtomicBool,
+    _graceful_agent_active: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     #[cfg(feature = "fleet-core")]
     if let Some(path) = fleet_setup {
@@ -164,7 +184,7 @@ async fn run_agent(
             ensure!(!once, "--once cannot be combined with a history retry plan");
             let ids = plan.request_ids().to_vec();
             let budget = plan.budget();
-            _history_retry_active.store(true, std::sync::atomic::Ordering::SeqCst);
+            _graceful_agent_active.store(true, std::sync::atomic::Ordering::SeqCst);
             return transport::run_history_v2_with_retry_until(
                 &runtime.policy,
                 creds,
@@ -320,7 +340,7 @@ async fn main() -> Result<()> {
     let runtime = Arc::new(Runtime::new(policy));
     let is_relay = matches!(&cli.command, Commands::Relay { .. });
     let (history_stop, history_stop_rx) = tokio::sync::watch::channel(false);
-    let history_retry_active = std::sync::atomic::AtomicBool::new(false);
+    let graceful_agent_active = std::sync::atomic::AtomicBool::new(false);
     let run = async {
         match cli.command {
             #[cfg(feature = "fleet-core")]
@@ -416,6 +436,8 @@ async fn main() -> Result<()> {
                 fleet_setup,
                 #[cfg(feature = "fleet-core")]
                 fleet_data_config,
+                #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+                fleet_directory_routes,
                 #[cfg(feature = "fleet-core")]
                 fleet_history,
             } => {
@@ -424,6 +446,13 @@ async fn main() -> Result<()> {
                     .as_deref()
                     .map(ferroc::fleet::route_control::ApprovedDataRoutes::load)
                     .transpose()?;
+                #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+                let routes = match fleet_directory_routes {
+                    Some(path) => Some(
+                        ferroc::fleet::route_control::ApprovedDataRoutes::load_directory(&path)?,
+                    ),
+                    None => routes,
+                };
                 let relay = ferroc::relay::Relay::new(&db, &public_url, &admin_password)?;
                 let listener = tokio::net::TcpListener::bind(bind).await?;
                 eprintln!(
@@ -469,6 +498,12 @@ async fn main() -> Result<()> {
                 ca_cert: _,
                 #[cfg(feature = "fleet-core")]
                 fleet_setup,
+                #[cfg(feature = "fleet-core")]
+                fleet_directory_config,
+                #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+                fleet_directory_target,
+                #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+                fleet_directory_source,
             } => {
                 eprintln!(
                     "agent outbound network: {}",
@@ -512,11 +547,115 @@ async fn main() -> Result<()> {
                         fleet_setup.is_none(),
                         "--fleet-setup requires existing paired credentials; pair without setup first"
                     );
+                    #[cfg(feature = "fleet-core")]
+                    ensure!(
+                        fleet_directory_config.is_none(),
+                        "directory provisioning requires existing paired credentials; pair first"
+                    );
                     let relay =
                         relay.context("no saved credentials; specify --relay <HTTPS URL>")?;
                     transport::pair_with_network(&relay, &name, &path, &runtime.policy.network)
                         .await?
                 };
+                #[cfg(feature = "fleet-core")]
+                if let Some(path) = fleet_directory_config {
+                    let config = ferroc::fleet::directory_service::DirectoryConfig::load(
+                        &path,
+                        &creds.device_id,
+                    )?;
+                    runtime.open_fleet_directory(config)?;
+                }
+                #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+                if let Some(approval) = fleet_directory_source {
+                    use ferroc::fleet::{
+                        directory_catalog::ConfirmedDirectorySource, setup_config::SetupProvision,
+                        sync_run::RunState,
+                    };
+                    use std::io::Write;
+                    ensure!(
+                        runtime.policy.allow_transfers,
+                        "directory source disabled by --no-transfers"
+                    );
+                    let setup = fleet_setup
+                        .as_deref()
+                        .context("directory source requires --fleet-setup")?;
+                    let provision = Arc::new(SetupProvision::load_directory_source(
+                        setup,
+                        &creds.device_id,
+                    )?);
+                    runtime.open_fleet_directory_source(provision.clone())?;
+                    let source = ConfirmedDirectorySource::load_local(
+                        &approval,
+                        &runtime,
+                        &creds.device_id,
+                    )?;
+                    let planned_directories = source.planned_directories();
+                    graceful_agent_active.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return transport::run_with_directory_source_until(runtime.clone(), &creds, &provision, source, |status| {
+                        let state = match status.state {
+                            RunState::Running => "running", RunState::Blocked => "blocked",
+                            RunState::Cancelled => "cancelled", RunState::Complete => "complete",
+                        };
+                        let mut stdout = std::io::stdout().lock();
+                        writeln!(stdout, "{}", serde_json::json!({
+                            "event":"fleetDirectorySourceStatus", "version":1, "state":state,
+                            "planned":status.planned, "settled":status.settled, "failed":status.failed,
+                            "cancelled":status.cancelled, "settledBytes":status.settled_bytes,
+                            "plannedDirectories":planned_directories,
+                            "targetDirectoryPreparationObserved":false,
+                            "remoteCleanupConfirmed":false,
+                        }))?;
+                        stdout.flush()?;
+                        Ok(())
+                    }, history_stop_rx).await;
+                }
+                #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+                if let Some(approval) = fleet_directory_target {
+                    ensure!(
+                        runtime.policy.allow_transfers,
+                        "directory target disabled by --no-transfers"
+                    );
+                    let setup = fleet_setup
+                        .as_deref()
+                        .context("directory target requires --fleet-setup")?;
+                    let provision =
+                        ferroc::fleet::setup_config::SetupProvision::load_directory_target(
+                            setup,
+                            &creds.device_id,
+                        )?;
+                    let target =
+                        ferroc::fleet::directory_catalog::ConfirmedDirectoryTarget::load_local(
+                            &approval,
+                            &runtime,
+                            &creds.device_id,
+                        )?;
+                    graceful_agent_active.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return transport::run_with_directory_target_until(
+                        runtime.clone(),
+                        &creds,
+                        &provision,
+                        target,
+                        &|event| match event {
+                            transport::AgentEvent::Connected => {
+                                eprintln!("fleet directory target connected")
+                            }
+                            transport::AgentEvent::DirectoryTargetPrepared { created } => {
+                                eprintln!(
+                                    "fleet directory target prepared locally: {created} directories"
+                                )
+                            }
+                            transport::AgentEvent::DirectoryTargetMtimeObserved { directories } => {
+                                eprintln!("fleet directory target mtime verified locally: {directories} directories")
+                            }
+                            transport::AgentEvent::DirectoryTargetDrained => {
+                                eprintln!("fleet directory target drained locally")
+                            }
+                            _ => {}
+                        },
+                        history_stop_rx,
+                    )
+                    .await;
+                }
                 run_agent(
                     runtime.clone(),
                     &creds,
@@ -524,7 +663,7 @@ async fn main() -> Result<()> {
                     #[cfg(feature = "fleet-core")]
                     fleet_setup,
                     history_stop_rx,
-                    &history_retry_active,
+                    &graceful_agent_active,
                 )
                 .await?;
             }
@@ -539,7 +678,7 @@ async fn main() -> Result<()> {
             tokio::select! {
                 r = &mut run => r,
                 _ = tokio::signal::ctrl_c() => {
-                    if history_retry_active.load(std::sync::atomic::Ordering::SeqCst) {
+                    if graceful_agent_active.load(std::sync::atomic::Ordering::SeqCst) {
                         let _ = history_stop.send(true);
                         run.await
                     } else { Ok(()) }

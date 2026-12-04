@@ -1,4 +1,132 @@
 use super::*;
+#[test]
+fn cooperative_recovery_keeps_independent_source_history_and_target_checkpoint_gates() {
+    let f = fixture();
+    let (mut v, recovery, _) = local_recovery_fixture(&f);
+    v["rounds"][0]["recovery"] =
+        json!({"oldJob":recovery.old_job,"checkpoint":recovery.checkpoint,"maxPrefixBytes":3});
+    v["rounds"][0]["issuedAtMs"] = json!(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            - 1000
+    );
+    v["leaseAuthority"] = json!({"kind":"singleOwnerSystemClock","uncertaintyMs":10});
+    v["dataRoutes"] = json!(true);
+    v["transfer"] = json!({"windowChunks":4,"mcp":true,"cooperativeCancel":true,"sourceTaskDb":f._root.path().join("tasks.db")});
+    with_env(|| {
+        write(&f, &v);
+        let p = SetupProvision::load(&f.path, "dev-a").unwrap();
+        assert!(p.transfer().unwrap().cooperative_cancel());
+        assert!(p.mcp_transfer_requested());
+        let mut bad = v.clone();
+        bad["transfer"]["mcp"] = json!(false);
+        write(&f, &bad);
+        assert!(SetupProvision::load(&f.path, "dev-a").is_err());
+        let mut bad = v.clone();
+        bad["transfer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("sourceTaskDb");
+        write(&f, &bad);
+        assert!(SetupProvision::load(&f.path, "dev-a").is_err());
+    });
+    assert!(!f._root.path().join("tasks.db").exists());
+    let mut f = fixture();
+    f.value["rounds"][0]["role"] = json!("target");
+    let source = f.value["rounds"][0]["job"]["sourceDevice"].clone();
+    let target = f.value["rounds"][0]["job"]["targetDevice"].clone();
+    f.value["rounds"][0]["job"]["sourceDevice"] = target;
+    f.value["rounds"][0]["job"]["targetDevice"] = source;
+    let (mut v, recovery, _) = local_recovery_fixture(&f);
+    v["rounds"][0]["recovery"] = json!({"oldJob":recovery.old_job,"checkpoint":recovery.checkpoint,"maxPrefixBytes":3,"stoppedOwner":Uuid::new_v4(),"revision":3});
+    v["rounds"][0]["issuedAtMs"] = json!(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            - 1000
+    );
+    v["leaseAuthority"] = json!({"kind":"singleOwnerSystemClock","uncertaintyMs":10});
+    v["dataRoutes"] = json!(true);
+    v["transfer"] = json!({"windowChunks":4,"cooperativeCancel":true,"hostDb":f._root.path().join("host.db"),"retainedCheckpointBytes":65536});
+    with_env(|| {
+        write(&f, &v);
+        let p = SetupProvision::load(&f.path, "dev-a").unwrap();
+        assert!(p.transfer().unwrap().cooperative_cancel());
+        assert_eq!(
+            p.transfer().unwrap().retained_checkpoint_bytes(),
+            Some(65536)
+        );
+        let mut bad = v.clone();
+        bad["transfer"]["linuxAnonymousStage"] = json!(true);
+        write(&f, &bad);
+        assert!(SetupProvision::load(&f.path, "dev-a").is_err());
+    });
+    assert!(!f._root.path().join("host.db").exists());
+}
+
+#[test]
+fn cooperative_cancel_is_local_optin_and_refuses_unwired_combinations() {
+    let f = fixture();
+    let mut value = f.value.clone();
+    value["dataRoutes"] = json!(true);
+    value["rounds"][0]["issuedAtMs"] = json!(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            - 1000
+    );
+    value["leaseAuthority"] = json!({"kind":"singleOwnerSystemClock","uncertaintyMs":10});
+    value["transfer"] = json!({"windowChunks":8,"mcp":true});
+    write(&f, &value);
+    with_env(|| {
+        assert!(
+            !SetupProvision::load(&f.path, "dev-a")
+                .unwrap()
+                .transfer()
+                .unwrap()
+                .cooperative_cancel()
+        );
+    });
+    value["transfer"]["cooperativeCancel"] = json!(true);
+    write(&f, &value);
+    with_env(|| {
+        assert!(
+            SetupProvision::load(&f.path, "dev-a")
+                .unwrap()
+                .transfer()
+                .unwrap()
+                .cooperative_cancel()
+        );
+    });
+    let mut bad = value.clone();
+    bad["transfer"]["mcp"] = json!(false);
+    write(&f, &bad);
+    with_env(|| {
+        let e = SetupProvision::load(&f.path, "dev-a").err().unwrap();
+        assert!(
+            e.to_string().contains("requires the local MCP task owner"),
+            "{e:#}"
+        );
+    });
+    let mut bad = value;
+    bad["transfer"]["retainedCheckpointBytes"] = json!(4194304);
+    write(&f, &bad);
+    with_env(|| {
+        let e = SetupProvision::load(&f.path, "dev-a").err().unwrap();
+        assert!(
+            e.to_string()
+                .contains("retained checkpoints require a named target"),
+            "{e:#}"
+        );
+    });
+    assert!(!f._root.path().join("d.bin").exists());
+    assert!(!f._root.path().join("host.db").exists());
+}
+
 use crate::fleet::{
     identity::{PeerApproval, Protection},
     job::JOB_VERSION,
@@ -115,6 +243,7 @@ fn local_recovery_fixture(f: &F) -> (Value, RecoveryPlan, ValidatedGrant) {
             stopped_owner: None,
             revision: None,
             max_prefix_bytes: 3,
+            retain_job_deadline: false,
             lineage_id: None,
             generation: 1,
         },
@@ -385,6 +514,44 @@ fn recovery_config_requires_explicit_transfer_and_bounds_mcp_source() {
             provision
                 .recovery(serde_json::from_value(v["rounds"][0]["id"].clone()).unwrap())
                 .is_some()
+        );
+    });
+}
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn bound_operation_source_requires_explicit_journal_even_without_mcp() {
+    let f = fixture();
+    let (mut v, recovery, _) = local_recovery_fixture(&f);
+    let lineage = Uuid::new_v4();
+    v["rounds"][0]["job"]["idempotencyKey"] = json!(format!("resume-op-v1:{}:1", lineage.simple()));
+    v["rounds"][0]["job"]["deadlineMs"] = json!(recovery.old_job.deadline_ms);
+    v["rounds"][0]["recovery"] = json!({
+        "oldJob":recovery.old_job,"checkpoint":recovery.checkpoint,"maxPrefixBytes":3,
+        "lineageId":lineage,"generation":1,"retainJobDeadline":true,
+    });
+    v["leaseAuthority"] = json!({"kind":"singleOwnerSystemClock","uncertaintyMs":1});
+    v["dataRoutes"] = json!(true);
+    v["transfer"] = json!({"windowChunks":4});
+    with_env(|| {
+        write(&f, &v);
+        let error = SetupProvision::load(&f.path, "dev-a").err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("bound recovery operation requires an explicit source task database"),
+            "{error:#}"
+        );
+        let db = f._root.path().join("source-task.db");
+        v["transfer"]["sourceTaskDb"] = json!(db);
+        write(&f, &v);
+        let loaded = SetupProvision::load(&f.path, "dev-a").unwrap();
+        assert_eq!(
+            loaded.transfer().unwrap().source_task_db(),
+            Some(db.as_path())
+        );
+        assert!(
+            !db.exists(),
+            "configuration load cannot create a source journal"
         );
     });
 }
@@ -805,6 +972,126 @@ fn duplicate_jobs_round_bounds_unknown_fields_and_oversize_are_refused() {
         );
     });
 }
+
+#[test]
+fn candidate_exchange_is_explicit_and_restricted_at_config_load() {
+    let f = fixture();
+    with_env(|| {
+        let mut value = f.value.clone();
+        let issued = value["rounds"][0]["issuedAtMs"].as_u64().unwrap() - 5000;
+        value["rounds"][0]["issuedAtMs"] = json!(issued);
+        value["rounds"][0]["job"]["route"] = json!("directPreferred");
+        value["leaseAuthority"] = json!({"kind":"singleOwnerSystemClock","uncertaintyMs":10});
+        value["dataRoutes"] = json!(true);
+        value["candidateExchange"] = json!({"server":"192.0.2.20:3478","observedLocal":"192.0.2.21:45001","observedPeer":"192.0.2.22:45002","issuedAtMs":issued,"expiresAtMs":issued+100000});
+        write(&f, &value);
+        #[cfg(not(feature = "fleet-quic"))]
+        assert!(
+            format!(
+                "{:#}",
+                SetupProvision::load(&f.path, "dev-a").err().unwrap()
+            )
+            .contains("unknown field `candidateExchange`")
+        );
+        #[cfg(feature = "fleet-quic")]
+        {
+            let provision = SetupProvision::load(&f.path, "dev-a").unwrap();
+            assert!(provision.candidate_exchange().is_some());
+            let mut live = value.clone();
+            live["candidateExchange"]["localBind"] = json!("127.0.0.1:0");
+            write(&f, &live);
+            let error = SetupProvision::load(&f.path, "dev-a").err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("exactly one of observedLocal and localBind")
+            );
+            live["candidateExchange"]
+                .as_object_mut()
+                .unwrap()
+                .remove("observedLocal");
+            write(&f, &live);
+            let loaded = SetupProvision::load(&f.path, "dev-a").unwrap();
+            assert!(
+                matches!(loaded.candidate_exchange().unwrap().local, CandidateLocalObservation::Stun(addr) if addr.port() == 0)
+            );
+            for bind in ["0.0.0.0:0", "[::1]:0", "239.0.0.1:0"] {
+                live["candidateExchange"]["localBind"] = json!(bind);
+                write(&f, &live);
+                let error = SetupProvision::load(&f.path, "dev-a").err().unwrap();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("localBind must be a concrete IPv4 address")
+                );
+            }
+            live["candidateExchange"]
+                .as_object_mut()
+                .unwrap()
+                .remove("localBind");
+            write(&f, &live);
+            let error = SetupProvision::load(&f.path, "dev-a").err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("exactly one of observedLocal and localBind")
+            );
+
+            let mut ordinary = value.clone();
+            ordinary
+                .as_object_mut()
+                .unwrap()
+                .remove("candidateExchange");
+            write(&f, &ordinary);
+            assert!(
+                SetupProvision::load(&f.path, "dev-a")
+                    .unwrap()
+                    .candidate_exchange()
+                    .is_none()
+            );
+
+            for (path, replacement, reason) in [
+                ("/dataRoutes", json!(false), "one static non-MCP DATA round"),
+                (
+                    "/transfer",
+                    json!({"mcp":true,"windowChunks":4}),
+                    "one static non-MCP DATA round",
+                ),
+                (
+                    "/rounds/0/job/route",
+                    json!("relayOnly"),
+                    "fresh DirectPreferred round",
+                ),
+                (
+                    "/candidateExchange/observedPeer",
+                    json!("192.0.2.22:0"),
+                    "concrete unicast",
+                ),
+                (
+                    "/candidateExchange/observedLocal",
+                    json!("239.0.0.1:45001"),
+                    "concrete unicast",
+                ),
+                (
+                    "/candidateExchange/expiresAtMs",
+                    json!(issued + 120001),
+                    "outside the configured grant",
+                ),
+            ] {
+                let mut invalid = value.clone();
+                if path == "/transfer" {
+                    invalid["transfer"] = replacement;
+                } else {
+                    *invalid.pointer_mut(path).unwrap() = replacement;
+                }
+                write(&f, &invalid);
+                let error = SetupProvision::load(&f.path, "dev-a").err().expect(path);
+                assert!(format!("{error:#}").contains(reason), "{path}: {error:#}");
+            }
+        }
+    });
+}
+
 #[test]
 fn data_route_configuration_is_explicit_and_requires_local_lease_authority() {
     let f = fixture();

@@ -208,7 +208,11 @@ impl<'h, 'r> CommitCandidate<'h, 'r> {
                 offset == total && actual == self.snapshot().job().sha256,
                 "publication Runtime-gate SHA256 mismatch"
             );
+            if let Some(mtime) = self.mtime {
+                mtime.apply(&self.inner.inner.file)?;
+            }
             self.inner.inner.file.sync_all()?;
+            self.verify_mtime()?;
             ensure!(
                 self.inner.inner.file.metadata()?.len() == total,
                 "publication final size changed"
@@ -226,6 +230,7 @@ impl<'h, 'r> CommitCandidate<'h, 'r> {
                 Ok(())
             })?;
             after_marker(&mut self)?;
+            self.verify_mtime()?;
             // No DB waits while gate owned. Once this mutex is acquired,
             // cancellation queues BEHIND the native attempt, not through it.
             let parent = no_wait(host, |db| {
@@ -326,6 +331,7 @@ impl<'h, 'r> CommitCandidate<'h, 'r> {
             })?;
             after_rename(&mut self)?;
             let _parent = check(&self)?;
+            self.verify_mtime()?;
             ensure!(
                 self.inner.inner.file.metadata()?.len() == total,
                 "publication final size changed"

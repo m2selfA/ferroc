@@ -27,6 +27,10 @@ struct Two {
     fb: Fingerprint,
 }
 fn two() -> Two {
+    two_with_route(RoutePolicy::RelayOnly)
+}
+
+fn two_with_route(route: RoutePolicy) -> Two {
     let root = tempfile::tempdir().unwrap();
     let fleet = Uuid::new_v4();
     let wrap = || {
@@ -91,7 +95,7 @@ fn two() -> Two {
         sha256: Sha256::digest(b"abc").into(),
         overwrite: false,
         pre_image_sha256: None,
-        route: RoutePolicy::RelayOnly,
+        route,
         deadline_ms: 60_100,
         idempotency_key: "setup-agent-unit".into(),
     };
@@ -375,6 +379,173 @@ fn leased_b(t: &Two) -> crate::fleet::setup_lease::SetupLease {
     )
     .unwrap()
 }
+
+#[cfg(feature = "fleet-quic")]
+#[path = "setup_candidate_exchange_tests.rs"]
+mod candidate_exchange_tests;
+
+#[cfg(feature = "fleet-quic")]
+#[path = "setup_retirement_vote_tests.rs"]
+mod retirement_vote_tests;
+
+#[cfg(feature = "fleet-quic")]
+mod live_candidate {
+    use super::*;
+    use crate::fleet::{candidate::DirectClaim, setup_lease::SetupLease};
+
+    pub(super) fn pair(t: &Two) -> (SetupLease, SetupLease) {
+        let (a, b) = prepared_pair(t);
+        (
+            t.ra.authenticate_fleet_setup(
+                a,
+                local(t, 'a'),
+                Direction::SourceToTarget,
+                synthetic_anchor(),
+            )
+            .unwrap(),
+            t.rb.authenticate_fleet_setup(
+                b,
+                local(t, 'b'),
+                Direction::TargetToSource,
+                synthetic_anchor(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn claim(observed: &str, issued: u64, expires: u64) -> DirectClaim {
+        DirectClaim::new(
+            "192.0.2.20:3478".parse().unwrap(),
+            observed.parse().unwrap(),
+            issued,
+            expires,
+        )
+        .unwrap()
+    }
+
+    fn observation(claim: &DirectClaim) -> (std::net::SocketAddr, std::net::SocketAddr) {
+        (claim.server(), claim.observed())
+    }
+
+    #[test]
+    fn same_setup_verifies_both_roles_without_route_or_record_effects() {
+        let t = two_with_route(RoutePolicy::DirectPreferred);
+        let (mut a, mut b) = pair(&t);
+        let sees_b = claim("192.0.2.22:45002", 100, 50_000);
+        let sees_a = claim("192.0.2.21:45001", 100, 50_000);
+        let sa = a.sign_candidate_observation(&sees_b).unwrap();
+        let sb = b.sign_candidate_observation(&sees_a).unwrap();
+        b.verify_candidate_observation(&sees_b, &sa, observation(&sees_b))
+            .unwrap();
+        a.verify_candidate_observation(&sees_a, &sb, observation(&sees_a))
+            .unwrap();
+        assert!(!a.test_route_ticket_held() && !b.test_route_ticket_held());
+        assert!(a.request_data_route(Uuid::new_v4()).is_ok());
+        let frame = a.seal_data(0, b"abc").unwrap();
+        assert!(matches!(
+            b.open_record(&frame).unwrap(),
+            PeerRecord::Data { .. }
+        ));
+        assert!(!t.root.path().join("work-b/output.bin").exists());
+    }
+
+    #[test]
+    fn wrong_signature_role_or_observation_is_not_accepted() {
+        let t = two_with_route(RoutePolicy::DirectPreferred);
+        let (mut a, mut b) = pair(&t);
+        let sees_b = claim("192.0.2.22:45002", 100, 50_000);
+        let signature = a.sign_candidate_observation(&sees_b).unwrap();
+        let reflected = a
+            .verify_candidate_observation(&sees_b, &signature, observation(&sees_b))
+            .unwrap_err();
+        assert!(reflected.to_string().contains("signature invalid"));
+        let mut bad_signature = signature;
+        bad_signature[7] ^= 1;
+        let bad = b
+            .verify_candidate_observation(&sees_b, &bad_signature, observation(&sees_b))
+            .unwrap_err();
+        assert!(bad.to_string().contains("signature invalid"));
+        let wrong = observation(&claim("192.0.2.22:45003", 100, 50_000));
+        let conflict = b
+            .verify_candidate_observation(&sees_b, &signature, wrong)
+            .unwrap_err();
+        assert!(
+            conflict
+                .to_string()
+                .contains("contradicts our own observation")
+        );
+        b.verify_candidate_observation(&sees_b, &signature, observation(&sees_b))
+            .unwrap();
+    }
+
+    #[test]
+    fn fresh_ephemerals_with_same_job_and_grant_refuse_old_claim() {
+        let t = two_with_route(RoutePolicy::DirectPreferred);
+        let (mut a, mut b) = pair(&t);
+        let (_, mut next_b) = pair(&t);
+        let sees_b = claim("192.0.2.22:45002", 100, 50_000);
+        let sa = a.sign_candidate_observation(&sees_b).unwrap();
+        assert_eq!(b.grant().digest(), next_b.grant().digest());
+        b.verify_candidate_observation(&sees_b, &sa, observation(&sees_b))
+            .unwrap();
+        let wrong_session = next_b
+            .verify_candidate_observation(&sees_b, &sa, observation(&sees_b))
+            .unwrap_err();
+        assert!(wrong_session.to_string().contains("signature invalid"));
+    }
+
+    #[test]
+    fn windows_and_addresses_fail_closed_without_changing_grant() {
+        let t = two_with_route(RoutePolicy::DirectPreferred);
+        let (mut a, mut b) = pair(&t);
+        for bad in [
+            claim("192.0.2.22:45002", 100, 200),
+            claim("192.0.2.22:45002", 10_000, 50_000),
+            claim("192.0.2.22:45002", 99, 50_000),
+            claim("192.0.2.22:45002", 100, 60_101),
+            claim("0.0.0.0:45002", 100, 50_000),
+            claim("192.0.2.22:0", 100, 50_000),
+        ] {
+            assert!(a.sign_candidate_observation(&bad).is_err());
+            assert!(
+                b.verify_candidate_observation(&bad, &[0; 64], observation(&bad))
+                    .is_err()
+            );
+        }
+        let valid = claim("192.0.2.22:45002", 100, 50_000);
+        let signature = a.sign_candidate_observation(&valid).unwrap();
+        b.test_expire();
+        assert!(
+            b.verify_candidate_observation(&valid, &signature, observation(&valid))
+                .is_err()
+        );
+        assert_eq!(a.grant().digest(), t.proposal.digest());
+    }
+
+    #[test]
+    fn relay_only_presented_route_used_records_and_trust_drift_refuse() {
+        let t = two();
+        let claim = claim("192.0.2.22:45002", 100, 50_000);
+        assert!(leased_a(&t).sign_candidate_observation(&claim).is_err());
+
+        let t = two_with_route(RoutePolicy::DirectPreferred);
+        let mut a = leased_a(&t);
+        a.request_data_route(Uuid::new_v4()).unwrap();
+        assert!(a.sign_candidate_observation(&claim).is_err());
+
+        let mut used = leased_a(&t);
+        assert!(!used.seal_data(0, b"abc").unwrap().is_empty());
+        let error = used.sign_candidate_observation(&claim).unwrap_err();
+        assert!(error.to_string().contains("unused original records"));
+
+        let mut a = leased_a(&t);
+        t.a.set_peer_endpoint(B, EndpointSlot::Primary, "https://rotated.invalid", &t.fb)
+            .unwrap();
+        assert!(a.sign_candidate_observation(&claim).is_err());
+        assert!(a.is_closed());
+    }
+}
+
 #[tokio::test]
 async fn leased_route_ticket_is_bound_to_original_owner_and_consumed_once() {
     let t = two();

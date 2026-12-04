@@ -11,6 +11,9 @@ pub use commit_admission::{FinishedCandidate, ReceiptedCandidate, RenamedCandida
 pub use prefix_observation::SyncedPrefixObservation;
 #[path = "receive_resume.rs"]
 mod receive_resume;
+#[path = "receive_stop.rs"]
+mod receive_stop;
+pub use receive_stop::StoppedTarget;
 #[path = "retained_receiver.rs"]
 mod retained_receiver;
 #[cfg(test)]
@@ -62,6 +65,8 @@ pub struct HostReceiver<'h, 'r> {
     ranges: ReceiveRanges,
     /// Verified local recovery prefix, NOT negotiated by ordinary READY.
     resume_base: Option<Box<crate::fleet::control::ResumeBase>>,
+    #[cfg(any(windows, target_os = "linux"))]
+    required_mtime: Option<crate::fleet::file_mtime::FileMtime>,
     snapshot: Snapshot,
     faulted: bool,
     published: bool,
@@ -94,6 +99,10 @@ fn check_stage(
     published: bool,
 ) -> Result<File> {
     db.fence.check_connection(&db.connection)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(scope) = &host.directory_scope {
+        scope.check_destination(&host.attachment.runtime.policy, &s.job().destination_path)?;
+    }
     let r = s.stage().context("receive allocation missing")?;
     let a = r.allocation().context("receive binding missing")?;
     ensure!(
@@ -166,6 +175,22 @@ impl<'r> FleetHost<'r> {
             .lock()
             .map_err(|_| anyhow::anyhow!("host database poisoned"))?;
         let db = guard.as_mut().context("host database closed")?;
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow::anyhow!("filesystem gate poisoned"))?;
+            let policy = &self.attachment.runtime.policy;
+            if let Some(scope) = &self.directory_scope {
+                scope.check_destination(policy, &job.destination_path)?;
+            } else {
+                crate::fleet::directory_scope::require_unmanaged_destination(
+                    policy,
+                    &job.destination_path,
+                )?;
+            }
+        }
         let (new, s) = db.journal()?.admit(job, now)?;
         ensure!(new, "receive replay/resume forbidden");
         let reserved = if anonymous {
@@ -213,6 +238,8 @@ impl<'r> FleetHost<'r> {
             records,
             ranges,
             resume_base: None,
+            #[cfg(any(windows, target_os = "linux"))]
+            required_mtime: None,
             snapshot,
             faulted: false,
             published: false,
@@ -226,6 +253,16 @@ impl<'r> FleetHost<'r> {
             persisted: 0,
             operation,
         })
+    }
+}
+#[cfg(any(windows, target_os = "linux"))]
+impl HostReceiver<'_, '_> {
+    pub(crate) fn with_directory_mtime(
+        mut self,
+        mtime: Option<crate::fleet::file_mtime::FileMtime>,
+    ) -> Self {
+        self.required_mtime = mtime;
+        self
     }
 }
 /// A LOCAL read-sequence hash observation, NOT a coherent snapshot, immutable content, a persisted
@@ -287,6 +324,23 @@ impl SealedReceiver<'_, '_> {
 }
 
 impl<'h, 'r> HostReceiver<'h, 'r> {
+    #[cfg(feature = "fleet-quic")]
+    pub(in crate::fleet) fn current_grant(&self) -> &ValidatedGrant {
+        self.records.grant()
+    }
+    pub(crate) fn directory_binding(
+        &self,
+        runtime: &crate::runtime::Runtime,
+        job: &crate::fleet::job::JobSpec,
+    ) -> bool {
+        std::ptr::eq(self.operation.host.runtime(), runtime)
+            && self.snapshot.job() == job
+            && !self.faulted
+            && !self.published
+            && self.resume_base.is_none()
+            && self.flow_window.is_none()
+            && self.ranges.received() == 0
+    }
     /// Consume the DATA writer after fresh authenticated FINISH. v5 marks DATA
     /// closure only, not successful hashing/verification or a commit permit.
     /// ```compile_fail

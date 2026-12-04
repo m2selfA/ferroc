@@ -178,7 +178,7 @@ where
                 creds,
                 None,
                 Some(history),
-                true,
+                super::SessionMode::HistoryRetry,
                 &|_| {},
                 watch,
             );

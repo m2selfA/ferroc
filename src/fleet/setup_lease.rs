@@ -56,6 +56,18 @@ impl ApprovedLocalClock {
         );
         Ok(())
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn catalog_sample(&self) -> ClockSample {
+        self.sample
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn same_catalog_anchor(&self) -> Self {
+        Self {
+            sample: self.sample,
+            earliest: self.earliest,
+            latest: self.latest,
+        }
+    }
     pub(crate) fn anchor(&self) -> Result<TrustedTimeAnchor> {
         TrustedTimeAnchor::approved_window(self.sample, self.earliest, self.latest)
     }
@@ -75,14 +87,36 @@ pub struct SetupLease {
     local: LocalSetupApproval,
     role: Direction,
     endpoint: PeerEndpoint,
+    #[cfg(feature = "fleet-quic")]
+    candidate_session: [u8; 32],
+    #[cfg(feature = "fleet-quic")]
+    candidate_exchange_started: bool,
     local_public: [u8; 32],
     peer_public: [u8; 32],
     records: Option<LeasedRecords>,
     route_request: Option<uuid::Uuid>,
     route_ticket: Option<zeroize::Zeroizing<String>>,
     route_claimed: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    directory: Option<Arc<super::directory_apply::DirectoryRoundBinding>>,
 }
 impl SetupLease {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn attach_directory(
+        &mut self,
+        runtime: &Runtime,
+        binding: Arc<super::directory_apply::DirectoryRoundBinding>,
+    ) -> Result<()> {
+        ensure!(self.directory.is_none(), "directory lease already attached");
+        let role = if self.role == Direction::SourceToTarget {
+            super::setup_config::RoleFile::Source
+        } else {
+            super::setup_config::RoleFile::Target
+        };
+        binding.check(runtime, self.grant(), role)?;
+        self.directory = Some(binding);
+        Ok(())
+    }
     pub fn grant(&self) -> &ValidatedGrant {
         &self.local.proposal
     }
@@ -93,6 +127,10 @@ impl SetupLease {
         self.records.is_none()
     }
     pub fn close(&mut self) {
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(binding) = self.directory.take() {
+            binding.close();
+        }
         self.route_ticket.take();
         self.route_claimed = false;
         if let Some(mut records) = self.records.take() {
@@ -113,6 +151,15 @@ impl SetupLease {
         &mut self,
         live: bool,
         op: impl FnOnce(&mut LeasedRecords) -> Result<T>,
+    ) -> Result<T> {
+        self.operate_checked(live, op, |_| Ok(()))
+    }
+
+    fn operate_checked<T>(
+        &mut self,
+        live: bool,
+        op: impl FnOnce(&mut LeasedRecords) -> Result<T>,
+        post: impl FnOnce(&mut LeasedRecords) -> Result<()>,
     ) -> Result<T> {
         let result = (|| {
             let runtime = self.runtime.upgrade().context("leased Runtime gone")?;
@@ -138,7 +185,7 @@ impl SetupLease {
             {
                 value = Err(error);
             }
-            Ok(value)
+            Ok(value.and_then(|value| post(records).map(|()| value)))
         })();
         // Trust/clock/authenticated-semantic faults consume THIS live owner.
         // An unauthenticated bad ciphertext alone must not poison valid records.
@@ -150,11 +197,244 @@ impl SetupLease {
             }
         }
     }
+    #[cfg(feature = "fleet-quic")]
+    fn require_candidate_phase(&self) -> Result<()> {
+        ensure!(
+            self.route_request.is_none() && self.route_ticket.is_none() && !self.route_claimed,
+            "candidate operations precede route presentation"
+        );
+        ensure!(
+            self.grant().job().route.direct_permitted()
+                && self.grant().lease_profile() == super::job::LeaseProfile::SingleOwner,
+            "candidate requires a direct-capable SingleOwner grant"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn begin_candidate_exchange(&mut self) -> Result<()> {
+        self.require_candidate_phase()?;
+        ensure!(
+            !self.candidate_exchange_started,
+            "candidate exchange already started on this lease"
+        );
+        self.candidate_exchange_started = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn check_candidate_observations(
+        &mut self,
+        local: &super::candidate::DirectClaim,
+        peer: &super::candidate::DirectClaim,
+    ) -> Result<()> {
+        self.require_candidate_phase()?;
+        let (local_issued, local_expires) = local.live_window()?;
+        let (peer_issued, peer_expires) = peer.live_window()?;
+        let check = |records: &mut LeasedRecords| {
+            records.check_candidate_window(
+                local_issued.max(peer_issued),
+                local_expires.min(peer_expires),
+            )
+        };
+        self.operate_checked(true, check, check)
+    }
+
+    /// Sign a trusted local caller's observation of the peer mapping for this
+    /// live setup only. This neither discovers addresses nor permits a route.
+    #[cfg(feature = "fleet-quic")]
+    pub fn sign_candidate_observation(
+        &mut self,
+        claim: &super::candidate::DirectClaim,
+    ) -> Result<[u8; 64]> {
+        self.require_candidate_phase()?;
+        let (issued, expires) = claim.live_window()?;
+        let session = self.candidate_session;
+        let identity = self.local.identity.clone();
+        let expected_identity = self.local_public;
+        let role = self.role;
+        let check = |records: &mut LeasedRecords| records.check_candidate_window(issued, expires);
+        self.operate_checked(
+            true,
+            |records| {
+                check(records)?;
+                identity
+                    .load_identity()?
+                    .sign_candidate_claim(&super::candidate::SigningMessage {
+                        claim,
+                        role,
+                        session: &session,
+                        expected_identity: &expected_identity,
+                    })
+            },
+            check,
+        )
+    }
+
+    /// Verify the peer's observation of our mapping against one independent
+    /// observation supplied by the trusted local caller (server, mapping).
+    /// This returns no route permit and neither consumes a ticket nor a record.
+    #[cfg(feature = "fleet-quic")]
+    pub fn verify_candidate_observation(
+        &mut self,
+        claim: &super::candidate::DirectClaim,
+        signature: &[u8; 64],
+        local_observation: (std::net::SocketAddr, std::net::SocketAddr),
+    ) -> Result<()> {
+        self.require_candidate_phase()?;
+        let (issued, expires) = claim.live_window()?;
+        let session = self.candidate_session;
+        let peer = self.peer_public;
+        let peer_role = match self.role {
+            Direction::SourceToTarget => Direction::TargetToSource,
+            Direction::TargetToSource => Direction::SourceToTarget,
+        };
+        let check = |records: &mut LeasedRecords| records.check_candidate_window(issued, expires);
+        self.operate_checked(
+            true,
+            |records| {
+                check(records)?;
+                claim.verify(&peer, peer_role, &session, signature)?;
+                claim.agrees_with_own_observation(&[local_observation])
+            },
+            check,
+        )
+    }
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn retirement_transcript(&self) -> [u8; 32] {
+        self.candidate_session
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn sign_retirement_vote(
+        &mut self,
+        vote: &super::retirement_vote::Vote,
+        window: (u64, u64),
+    ) -> Result<[u8; 64]> {
+        self.require_candidate_phase()?;
+        let identity = self.local.identity.clone();
+        let expected = self.local_public;
+        let check = |r: &mut LeasedRecords| r.check_candidate_window(window.0, window.1);
+        self.operate_checked(
+            true,
+            |r| {
+                check(r)?;
+                identity
+                    .load_identity()?
+                    .sign_retirement_vote(&vote.signing(&expected))
+            },
+            check,
+        )
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn verify_retirement_vote(
+        &mut self,
+        vote: &super::retirement_vote::Vote,
+        signature: &[u8; 64],
+        window: (u64, u64),
+    ) -> Result<()> {
+        self.require_candidate_phase()?;
+        let peer = self.peer_public;
+        let check = |r: &mut LeasedRecords| r.check_candidate_window(window.0, window.1);
+        self.operate_checked(
+            true,
+            |r| {
+                check(r)?;
+                vote.verify(&peer, signature)
+            },
+            check,
+        )
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn sign_relay_decision(
+        &mut self,
+        decision: &super::retirement_vote::relay_decision::Acceptance,
+        window: (u64, u64),
+    ) -> Result<[u8; 64]> {
+        self.require_candidate_phase()?;
+        let identity = self.local.identity.clone();
+        let expected = self.local_public;
+        let check = |r: &mut LeasedRecords| r.check_candidate_window(window.0, window.1);
+        self.operate_checked(
+            true,
+            |r| {
+                check(r)?;
+                identity
+                    .load_identity()?
+                    .sign_relay_decision(&decision.signing(&expected))
+            },
+            check,
+        )
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn verify_relay_decision(
+        &mut self,
+        decision: &super::retirement_vote::relay_decision::Acceptance,
+        signature: &[u8; 64],
+        window: (u64, u64),
+    ) -> Result<()> {
+        self.require_candidate_phase()?;
+        let peer = self.peer_public;
+        let check = |r: &mut LeasedRecords| r.check_candidate_window(window.0, window.1);
+        self.operate_checked(
+            true,
+            |r| {
+                check(r)?;
+                decision.verify(&peer, signature)
+            },
+            check,
+        )
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn check_retirement_live(&mut self, window: (u64, u64)) -> Result<()> {
+        self.require_candidate_phase()?;
+        let check = |r: &mut LeasedRecords| r.check_candidate_window(window.0, window.1);
+        self.operate_checked(true, check, check)
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn admit_direct_link(&mut self, link: &super::relay_io::FleetLink) -> Result<()> {
+        self.admit_direct_policy(link, super::job::RoutePolicy::DirectOnly)
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn admit_preferred_direct(
+        &mut self,
+        link: &super::relay_io::FleetLink,
+    ) -> Result<()> {
+        self.admit_direct_policy(link, super::job::RoutePolicy::DirectPreferred)
+    }
+
+    #[cfg(feature = "fleet-quic")]
+    fn admit_direct_policy(
+        &mut self,
+        link: &super::relay_io::FleetLink,
+        policy: super::job::RoutePolicy,
+    ) -> Result<()> {
+        self.require_candidate_phase()?;
+        ensure!(
+            self.candidate_exchange_started && self.grant().job().route == policy,
+            "direct stock admission requires the configured candidate policy"
+        );
+        link.require_direct_admission(self.grant(), self.role)?;
+        self.check_active()?;
+        link.require_direct_admission(self.grant(), self.role)?;
+        self.route_claimed = true;
+        Ok(())
+    }
+
     /// A separate declaration on the authenticated native control socket. It is
     /// not relay-issued file permission or a proof of this private lease state.
     pub(crate) fn request_data_route(&mut self, id: uuid::Uuid) -> Result<serde_json::Value> {
         ensure!(
-            !id.is_nil() && self.route_request.is_none(),
+            !id.is_nil()
+                && self.route_request.is_none()
+                && !self.route_claimed
+                && self.grant().job().route.relay_permitted(),
             "DATA route request already used/invalid"
         );
         self.check_active()?;
@@ -229,6 +509,35 @@ impl SetupLease {
         }
         result
     }
+    #[cfg(feature = "fleet-quic")]
+    pub(super) async fn connect_link_until(
+        &mut self,
+        net: &crate::network::Network,
+        token: &str,
+        until: tokio::time::Instant,
+    ) -> Result<crate::fleet::relay_io::FleetLink> {
+        self.check_active()?;
+        let ticket = self
+            .route_ticket
+            .take()
+            .context("DATA route ticket not held")?;
+        self.route_claimed = true;
+        let result = crate::fleet::relay_io::FleetLink::connect_until(
+            net,
+            self.endpoint.url(),
+            token,
+            &ticket,
+            &self.local.proposal,
+            self.role,
+            until,
+        )
+        .await;
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+
     /// Move the SAME authenticated records into the existing SourceWindow only
     /// after this exact owner consumed its routing ticket. No record export and
     /// no second window from the same lease.
@@ -246,9 +555,17 @@ impl SetupLease {
             "routing ticket not consumed by this owner"
         );
         self.trust_current(runtime)?;
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(binding) = &self.directory {
+            binding.check(runtime, self.grant(), super::setup_config::RoleFile::Source)?;
+        }
         let records = self.records.take().context("leased setup closed")?;
         let source =
             crate::fleet::source_file::SourceFile::open(runtime, records, self.gate.clone())?;
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(binding) = &self.directory {
+            binding.matches_source(runtime, &source)?;
+        }
         crate::fleet::source_window::SourceWindow::new(source, window_chunks)
     }
     /// Move the SAME authenticated records into the EXISTING target receiver on
@@ -260,7 +577,11 @@ impl SetupLease {
         host: &'h crate::fleet::host::FleetHost<'r>,
     ) -> Result<crate::fleet::host::receiver::HostReceiver<'h, 'r>> {
         let records = self.take_target_records(host)?;
-        host.admit_receiver(records)
+        let mtime = self
+            .directory
+            .as_ref()
+            .and_then(|binding| binding.target_mtime());
+        Ok(host.admit_receiver(records)?.with_directory_mtime(mtime))
     }
     /// Explicit Linux anonymous stage, same ticket/Runtime/records. Unlinked
     /// bytes vanish on final FD drop; persistent full debt is not released.
@@ -270,7 +591,13 @@ impl SetupLease {
         host: &'h crate::fleet::host::FleetHost<'r>,
     ) -> Result<crate::fleet::host::receiver::HostReceiver<'h, 'r>> {
         let records = self.take_target_records(host)?;
-        host.admit_linux_anonymous_receiver(records)
+        let mtime = self
+            .directory
+            .as_ref()
+            .and_then(|binding| binding.target_mtime());
+        Ok(host
+            .admit_linux_anonymous_receiver(records)?
+            .with_directory_mtime(mtime))
     }
     #[cfg(any(windows, target_os = "linux"))]
     fn take_target_records(
@@ -291,6 +618,13 @@ impl SetupLease {
             "leased host uses another Runtime"
         );
         self.trust_current(&runtime)?;
+        if let Some(binding) = &self.directory {
+            binding.check(
+                &runtime,
+                self.grant(),
+                super::setup_config::RoleFile::Target,
+            )?;
+        }
         let records = self.records.take().context("leased setup closed")?;
         Ok(records)
     }
@@ -312,6 +646,10 @@ impl SetupLease {
         let runtime = self.runtime.upgrade().context("leased Runtime gone")?;
         let destination = std::path::PathBuf::from(&self.grant().job().destination_path);
         self.operate(true, |records| {
+            super::directory_scope::require_unmanaged_destination(
+                &runtime.policy,
+                &records.grant().job().destination_path,
+            )?;
             super::target_directories::prepare(&runtime.policy, root, &destination, || {
                 records.check_commit_admission()
             })
@@ -439,12 +777,20 @@ pub(crate) fn authenticate_local(
         local,
         role,
         endpoint: approval.endpoint().clone(),
+        #[cfg(feature = "fleet-quic")]
+        candidate_session: super::candidate::session_digest(
+            &t.bytes_with_profile(Direction::SourceToTarget, approval.grant().lease_profile())?,
+        ),
+        #[cfg(feature = "fleet-quic")]
+        candidate_exchange_started: false,
         local_public,
         peer_public,
         records: None,
         route_request: None,
         route_ticket: None,
         route_claimed: false,
+        #[cfg(any(windows, target_os = "linux"))]
+        directory: None,
     };
     owner.trust_current(runtime)?;
     owner.records = Some(prepared.authenticate(anchor)?);

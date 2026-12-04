@@ -42,6 +42,33 @@ impl LeaseProfile {
 #[serde(rename_all = "camelCase")]
 pub enum RoutePolicy {
     RelayOnly,
+    /// A direct carrier only. With no relay fallback, this policy is only
+    /// usable once the QUIC carrier exists.
+    #[cfg(feature = "fleet-core")]
+    DirectOnly,
+    /// Prefer a direct carrier; a relay handoff is permitted only before DATA
+    /// is admitted. Both carriers accept this policy deliberately.
+    #[cfg(feature = "fleet-core")]
+    DirectPreferred,
+}
+
+impl RoutePolicy {
+    /// The relay may carry this job (initially or after a pre-DATA handoff).
+    pub fn relay_permitted(self) -> bool {
+        match self {
+            Self::RelayOnly => true,
+            #[cfg(feature = "fleet-core")]
+            Self::DirectOnly => false,
+            #[cfg(feature = "fleet-core")]
+            Self::DirectPreferred => true,
+        }
+    }
+
+    /// Route policy permits native direct DATA; stock agents still use the relay.
+    #[cfg(feature = "fleet-core")]
+    pub fn direct_permitted(self) -> bool {
+        matches!(self, Self::DirectOnly | Self::DirectPreferred)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -177,6 +204,10 @@ impl JobSpec {
         }
         b.push(match self.route {
             RoutePolicy::RelayOnly => 0,
+            #[cfg(feature = "fleet-core")]
+            RoutePolicy::DirectOnly => 1,
+            #[cfg(feature = "fleet-core")]
+            RoutePolicy::DirectPreferred => 2,
         });
         b.extend_from_slice(&self.deadline_ms.to_be_bytes());
         Ok(b)

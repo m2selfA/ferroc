@@ -1,6 +1,16 @@
+#[cfg(all(feature = "fleet-quic", any(windows, target_os = "linux")))]
+#[path = "quic_data_tests.rs"]
+mod quic_data_tests;
+#[cfg(all(feature = "fleet-quic", target_os = "linux"))]
+#[path = "quic_twohost_tests.rs"]
+mod quic_twohost_tests;
 use super::*;
+use crate::fleet::job::RoutePolicy;
 #[path = "relay_backpressure_tests.rs"]
 mod backpressure_tests;
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "directory_apply_network_tests.rs"]
+mod directory_apply_network_tests;
 #[path = "relay_negative_tests.rs"]
 mod negative_tests;
 #[path = "relay_process_tests.rs"]
@@ -17,6 +27,8 @@ mod renewal_issue_tests;
 mod renewal_tests;
 #[path = "runtime_task_tests.rs"]
 mod runtime_task_tests;
+#[path = "relay_stop_tests.rs"]
+mod stop_tests;
 #[cfg(windows)]
 #[path = "relay_sync_exec_tests.rs"]
 mod sync_exec_tests;

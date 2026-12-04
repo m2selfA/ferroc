@@ -394,6 +394,24 @@ pub(super) fn check_security(file: &File) -> Result<()> {
     );
     Ok(())
 }
+// Test-only raw observation of a delete-pending retained object. Do not use this
+// in admission: production single_link_file_id below still requires one link.
+#[cfg(test)]
+pub(super) fn observed_file_id_and_links(file: &File) -> Result<(String, u32)> {
+    let mut info = FileInfo::default();
+    ensure!(
+        unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0,
+        "query test object identity failed"
+    );
+    Ok((
+        format!(
+            "win-{:08x}-{:08x}{:08x}",
+            info.volume, info.index_hi, info.index_lo
+        ),
+        info.links,
+    ))
+}
+
 pub(super) fn single_link_file_id(file: &File) -> Result<String> {
     let mut info = FileInfo::default();
     // SAFETY: File owns a live handle and info has the exact ABI layout above.

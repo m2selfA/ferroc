@@ -70,6 +70,23 @@ class ArtifactTests(unittest.TestCase):
         return v.cargo_artifacts('\n'.join(map(json.dumps, rows)), self.root, self.outputs, self.target,
                                  True, False, ['default', 'gui', 'fleet-core'])
 
+    def test_all_features_are_bound_to_own_metadata_not_stale_constants(self):
+        self.row['features'].append('fleet-quic')
+        own = {'manifest_path': str(self.root / 'Cargo.toml'),
+               'features': {feature: [] for feature in self.row['features']}}
+        foreign = {'manifest_path': str(self.root / 'other/Cargo.toml'),
+                   'features': {'unrelated': []}}
+        rows = '\n'.join(map(json.dumps, [self.row, {'reason': 'build-finished', 'success': True}]))
+        keys = v.verification_package({'packages': [foreign, own]}, self.root)['features']
+        args = (rows, self.root, self.outputs, self.target, True, False)
+        self.assertEqual(v.cargo_artifacts(*args, keys)[0]['key'], 'lib:ferroc')
+        with self.assertRaisesRegex(v.VerificationError, 'Cargo feature mismatch'):
+            self.parse()
+        with self.assertRaisesRegex(v.VerificationError, 'Cargo feature mismatch'):
+            v.cargo_artifacts(*args, [])
+        with self.assertRaises(v.VerificationError):
+            v.verification_package({'packages': [foreign, own, own]}, self.root)
+
     def test_exact_artifact_mapping(self):
         self.assertEqual(self.parse()[0]['sha256'], v.sha256(self.row['executable']))
 

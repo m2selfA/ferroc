@@ -1,0 +1,13 @@
+# Two-host capacity review to independent directory catalogs (#90)
+
+The unchanged stock ELF `67c11746d1a2ba8f693e02cad02a29c3051e04460c659b1913882af5bf0f95e9` from the 279-input capacity-set candidate ran on 3dv0 native Linux and delta WSL2 Linux. The source and the relay were on 3dv0; the target was on delta through isolated loopback SSH forwarding. Two new managed test partitions each settled one baseline file.
+
+The target ran `fleet-dir capacity-set` with the two complete observation pairs. Each partition showed one existing row and 127 remaining slots. The separately drafted catalogs used the same observations and constraints. The controller checked `planId`, target root, partition label and file count before starting each stock run. The independent audit also matched the capacity report's path order and byte total to the actual catalog jobs. The capacity report was not an execution input: both endpoints still used their own local confirmations, and the relay used a separate local approval. There was no shared database or pooling of slots.
+
+Alpha then settled 65 new files and Beta settled 64, exceeding the single-database limit only in aggregate. Final row counts were 66 and 65. Both baseline rows were preserved across every column. Fresh `capacity-set` reviews selected zero files, and both zero-file catalogs completed without DATA or new receipts. The same main SQLite bytes, full rows and target tree readbacks were retained after each zero-file run.
+
+The controller and 3dv0 independently replayed both original role archives. They matched 129 new receipt pairs and two baseline pairs to canonical JobSpec digests, both role events, SQLite and the actual published and source bytes. They rejected two auditor counterfactuals: using Alpha's catalog for Beta and substituting Beta's plan ID into Alpha's handoff. Those are audit tests, not new stock rejection probes. All 661 sealed originals passed SHA-256 readback on 3dv0. The first return upload targeted the wrong active SSH host and failed before copying the archive; the corrected transfer was verified byte for byte without rerunning the product.
+
+The isolated agents, relays and forwards exited, port 51359 rebound on both hosts, and both existing agent generations were unchanged. Acceptance: `artifacts/3dv0-main-development/directory-capacity-handoff90-v1/acceptance-v1.json`.
+
+This qualifies a manually reviewed two-partition handoff for 129 new files in the named topology. It does not add automatic partition assignment, reservation, cross-database atomicity, a 100000-file network result, EMPIAR or production qualification, public TLS, or a deployment. No product source changed.

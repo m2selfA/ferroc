@@ -10,6 +10,7 @@ license = "MIT"
 default = []
 # Default-off fleet components, explicit local setup CLI/library relay route; no MCP fleet tools.
 fleet-core = ["dep:ring"]
+fleet-quic = ["fleet-core", "dep:quinn", "dep:rustls"]
 gui = ["dep:windui"]
 
 [[bin]]
@@ -21,6 +22,8 @@ required-features = ["gui"]
 anyhow = "1"
 # Existing locked TLS/signature implementation, only exposed to fleet-core.
 ring = { version = "=0.17.14", optional = true }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"], optional = true }
 axum = { version = "0.8", features = ["ws", "form"] }
 base64 = "0.22"
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -66,3 +69,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 [profile.release]
 lto = "thin"
 strip = true
+
+# Keep the debug relay tests within their budget without reducing the KDF work factor.
+# Cargo's test profile inherits this dependency override from dev.
+[profile.dev.package.scrypt]
+opt-level = 3

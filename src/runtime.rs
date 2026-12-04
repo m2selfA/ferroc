@@ -25,6 +25,63 @@ pub struct Runtime {
     fleet_hosts: Arc<Mutex<crate::fleet::host::HostRegistration>>,
 }
 impl Runtime {
+    /// Explicit NATIVE operator action. Imported plan JSON is never authority.
+    #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+    pub fn approve_fleet_directory_apply<'r>(
+        &'r self,
+        plan: &crate::fleet::directory_plan::ReviewPlan,
+        role: crate::fleet::protocol::Direction,
+        approval: crate::fleet::directory_apply::ApplyApproval,
+        cancel: &crate::fleet::sync_exec::CancelToken,
+    ) -> Result<crate::fleet::directory_apply::ApprovedDirectory<'r>> {
+        crate::fleet::directory_apply::approve(
+            self,
+            self.fs_gate.clone(),
+            plan,
+            role,
+            approval,
+            cancel,
+        )
+    }
+
+    #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+    pub(crate) fn precheck_directory_offer(
+        &self,
+        store: &crate::fleet::identity::IdentityStore,
+        grant: &crate::fleet::job::ValidatedGrant,
+        peer: crate::fleet::setup::SetupPeer<'_>,
+        offer: &crate::fleet::setup::SetupOffer,
+    ) -> Result<()> {
+        let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        crate::fleet::setup::precheck_target_offer(
+            self,
+            self.fs_gate.clone(),
+            store,
+            grant,
+            peer,
+            offer,
+            now,
+        )
+    }
+
+    /// Local root aliases are the ONLY directories exposed by directory_scan.
+    /// No remote root selection or dynamic configuration mutation.
+    #[cfg(feature = "fleet-core")]
+    pub fn open_fleet_directory(
+        self: &Arc<Self>,
+        config: crate::fleet::directory_service::DirectoryConfig,
+    ) -> Result<()> {
+        let mut state = self.fleet_source_guard()?;
+        ensure!(
+            state.directory.is_none(),
+            "Runtime already has directory scans"
+        );
+        state.directory = Some(crate::fleet::directory_service::DirectoryService::open(
+            self, config,
+        )?);
+        Ok(())
+    }
+
     pub fn new(policy: Policy) -> Self {
         Self {
             policy,
@@ -80,6 +137,25 @@ impl Runtime {
         provision: std::sync::Arc<crate::fleet::setup_config::SetupProvision>,
         capacity: usize,
     ) -> Result<()> {
+        self.attach_fleet_tasks(provision, capacity, false)
+    }
+
+    /// Internal task attachment for a local directory-source session.
+    #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+    pub fn open_fleet_directory_source(
+        self: &Arc<Self>,
+        provision: Arc<crate::fleet::setup_config::SetupProvision>,
+    ) -> Result<()> {
+        self.attach_fleet_tasks(provision, 8, true)
+    }
+
+    #[cfg(feature = "fleet-core")]
+    fn attach_fleet_tasks(
+        self: &Arc<Self>,
+        provision: Arc<crate::fleet::setup_config::SetupProvision>,
+        capacity: usize,
+        directory_source: bool,
+    ) -> Result<()> {
         let mut state = self
             .fleet_hosts
             .lock()
@@ -94,7 +170,12 @@ impl Runtime {
         ensure!(state.tasks.is_none(), "Runtime already has fleet tasks");
         // Keep the short attachment cut through construction: shutdown cannot
         // win between validation and installing an untracked task table.
-        let mcp = crate::fleet::mcp_transfer::McpTransfer::open(self, provision, capacity)?;
+        let mcp = crate::fleet::mcp_transfer::McpTransfer::open(
+            self,
+            provision,
+            capacity,
+            directory_source,
+        )?;
         state.tasks = Some(mcp.task_table());
         state.mcp = Some(mcp);
         Ok(())
@@ -193,6 +274,26 @@ impl Runtime {
         proposal: crate::fleet::job::ValidatedGrant,
         clock: crate::fleet::setup_lease::ApprovedLocalClock,
     ) -> Result<crate::fleet::local_rounds::LocalRoundAdmission> {
+        self.approve_fleet_round_checked(
+            id,
+            role,
+            proposal,
+            clock,
+            #[cfg(any(windows, target_os = "linux"))]
+            None,
+        )
+    }
+    #[cfg(feature = "fleet-core")]
+    pub(crate) fn approve_fleet_round_checked(
+        self: &Arc<Self>,
+        id: uuid::Uuid,
+        role: crate::fleet::setup_config::RoleFile,
+        proposal: crate::fleet::job::ValidatedGrant,
+        clock: crate::fleet::setup_lease::ApprovedLocalClock,
+        #[cfg(any(windows, target_os = "linux"))] directory: Option<
+            Arc<crate::fleet::directory_apply::DirectoryRoundBinding>,
+        >,
+    ) -> Result<crate::fleet::local_rounds::LocalRoundAdmission> {
         let state = self.fleet_source_guard()?;
         let rounds = state
             .local_rounds
@@ -210,13 +311,34 @@ impl Runtime {
                 .mcp
                 .as_ref()
                 .expect("checked MCP attachment")
-                .check_native_source_admission(&proposal)?;
+                .check_native_source_admission(&proposal, {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    {
+                        directory.as_ref().and_then(|d| d.task_scope())
+                    }
+                    #[cfg(not(any(windows, target_os = "linux")))]
+                    {
+                        None
+                    }
+                })?;
         }
         let _gate = self
             .fs_gate
             .lock()
             .map_err(|_| anyhow::anyhow!("filesystem gate poisoned"))?;
-        rounds.approve(self, id, role, proposal, clock)
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(binding) = &directory {
+            binding.check_under_gate(self, &proposal, role)?;
+        }
+        rounds.approve(
+            self,
+            id,
+            role,
+            proposal,
+            clock,
+            #[cfg(any(windows, target_os = "linux"))]
+            directory,
+        )
     }
     #[cfg(feature = "fleet-core")]
     pub(crate) fn bind_fleet_local_rounds(
@@ -593,6 +715,64 @@ impl Runtime {
     ) -> Result<crate::fleet::host::FleetHost<'_>> {
         crate::fleet::host::FleetHost::open(self, path, self.fs_gate.clone(), limits)
     }
+    #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+    pub(crate) fn open_directory_host(
+        &self,
+        scope: Arc<crate::fleet::directory_scope::DirectoryScopeFence>,
+        limits: crate::fleet::inventory::InventoryLimits,
+    ) -> Result<crate::fleet::host::FleetHost<'_>> {
+        crate::fleet::host::FleetHost::open_directory(self, self.fs_gate.clone(), limits, scope)
+    }
+    #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+    pub(crate) fn plan_directory_capacity(
+        &self,
+        args: &crate::fleet::directory_capacity::CapacityArgs,
+    ) -> Result<crate::fleet::directory_capacity::CapacityPlan> {
+        let review = args.review()?;
+        let used = self.observe_directory_capacity(&self.policy.roots, args, &review)?;
+        crate::fleet::directory_capacity::build(
+            &review,
+            &args.partition,
+            used.rows,
+            args.batch_files,
+        )
+    }
+
+    #[cfg(all(feature = "fleet-core", any(windows, target_os = "linux")))]
+    pub(crate) fn observe_directory_capacity(
+        &self,
+        roots: &[std::path::PathBuf],
+        args: &crate::fleet::directory_capacity::CapacityArgs,
+        review: &crate::fleet::directory_plan::ReviewPlan,
+    ) -> Result<crate::fleet::directory_capacity::CapacityObservation> {
+        let _registration = self.fleet_host_claim()?;
+        let _gate = self
+            .fs_gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("filesystem gate poisoned"))?;
+        ensure!(
+            roots.iter().all(|p| self.policy.roots.contains(p)),
+            "capacity roots must be explicitly allowed"
+        );
+        let mut policy = self.policy.clone();
+        policy.roots = roots.to_vec();
+        crate::fleet::directory_capacity::observe(&policy, args, review)
+    }
+    /// Internal CLI diagnostic mode: existing DB only; no host/schema setup.
+    #[cfg(feature = "fleet-core")]
+    pub(crate) fn plan_fleet_disposal(
+        &self,
+        path: &std::path::Path,
+        roots: &[std::path::PathBuf],
+    ) -> Result<Value> {
+        let _registration = self.fleet_host_claim()?;
+        let _gate = self
+            .fs_gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("filesystem gate poisoned"))?;
+        crate::fleet::disposal_plan::observe(&self.policy, path, roots)
+    }
+
     #[cfg(feature = "fleet-core")]
     pub(crate) fn fleet_host_claim(
         &self,
@@ -643,6 +823,7 @@ impl Runtime {
                 // Attempt all stops even if one control is poisoned. This phase
                 // signals task cancellation before any asynchronous drain, so a
                 // dropped shutdown observer cannot reopen admission or strand work.
+                let directory_stop = state.directory.as_ref().map(|d| d.stop()).transpose();
                 let history_mcp_stop = history_mcp.as_ref().map(|m| m.stop_admission()).transpose();
                 let history_stop = history_backend
                     .as_ref()
@@ -664,6 +845,7 @@ impl Runtime {
                 queries_stop?;
                 history_stop?;
                 history_mcp_stop?;
+                directory_stop?;
                 Ok::<_, anyhow::Error>((
                     tasks,
                     setup,
@@ -778,6 +960,17 @@ impl Runtime {
                     crate::files::call(&policy, &tool, &args)
                 })
                 .await?
+            }
+            #[cfg(feature = "fleet-core")]
+            "directory_scan" => {
+                let directory = self
+                    .fleet_hosts
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Runtime fleet registration poisoned"))?
+                    .directory
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("directory scans are not enabled locally"))?;
+                directory.call(args).await
             }
             #[cfg(feature = "fleet-core")]
             "transfer_reconcile" => {
@@ -962,6 +1155,15 @@ impl Runtime {
     #[cfg(feature = "fleet-core")]
     pub fn tools_for(&self) -> Result<Vec<ToolDefinition>> {
         let mut base = tools();
+        if self
+            .fleet_hosts
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Runtime fleet registration poisoned"))?
+            .directory
+            .is_some()
+        {
+            base.push(crate::fleet::directory_service::tool());
+        }
         if self.fleet_mcp()?.is_some() {
             base.extend(crate::fleet::mcp_transfer::tool_definitions());
         }

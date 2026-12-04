@@ -31,7 +31,7 @@ use uuid::Uuid;
 const HISTORY: usize = 64;
 const OUTBOX: usize = 8;
 const INBOX: usize = 2;
-const ROUND_BUDGET: Duration = Duration::from_secs(30);
+pub(crate) const ROUND_BUDGET: Duration = Duration::from_secs(30);
 const WRITE_BUDGET: Duration = Duration::from_secs(5);
 const MAX_ENVELOPE: usize = 2 * MAX_SETUP_MESSAGE + 4096;
 /// Trusted LOCAL authority decision for signing time only. No input comes from
@@ -104,6 +104,32 @@ struct Incoming {
     stage: Stage,
     payload: String,
 }
+impl Incoming {
+    fn decode(raw: &str) -> Result<Self> {
+        ensure!(raw.len() <= MAX_ENVELOPE, "setup envelope too large");
+        let frame: Self = serde_json::from_str(raw)?;
+        ensure!(
+            frame.kind == "fleetSetup"
+                && !frame.id.is_nil()
+                && frame.payload.len() <= MAX_SETUP_MESSAGE,
+            "invalid setup envelope"
+        );
+        device_digest(&frame.from_device)?;
+        Ok(frame)
+    }
+}
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn directory_offer(raw: &str) -> Result<Option<(Uuid, String, SetupOffer)>> {
+    let frame = Incoming::decode(raw)?;
+    if frame.stage != Stage::Offer {
+        return Ok(None);
+    }
+    Ok(Some((
+        frame.id,
+        frame.from_device,
+        SetupOffer::decode(frame.payload.as_bytes())?,
+    )))
+}
 struct Entry {
     peer: String,
     role: Direction,
@@ -118,12 +144,25 @@ struct Entry {
     active: bool,
     completing: bool,
 }
-#[derive(Default)]
 struct State {
+    directory_history: super::directory_history::History,
     closed: bool,
     entries: BTreeMap<Uuid, Entry>,
     jobs: HashSet<[u8; 32]>,
     bindings: HashSet<[u8; 32]>,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            closed: false,
+            entries: BTreeMap::new(),
+            jobs: HashSet::new(),
+            bindings: HashSet::new(),
+            directory_history: super::directory_history::History::new(
+                super::directory_history::Domain::Backend,
+            ),
+        }
+    }
 }
 pub(crate) struct SetupControl {
     runtime: Weak<Runtime>,
@@ -243,20 +282,30 @@ impl SetupBackend {
         id: Uuid,
         local: LocalSetupApproval,
     ) -> Result<oneshot::Receiver<Result<PreparedSetup>>> {
-        self.start(id, local, Direction::SourceToTarget)
+        self.start(id, local, Direction::SourceToTarget, None)
     }
     pub fn arm_target(
         &self,
         id: Uuid,
         local: LocalSetupApproval,
     ) -> Result<oneshot::Receiver<Result<PreparedSetup>>> {
-        self.start(id, local, Direction::TargetToSource)
+        self.start(id, local, Direction::TargetToSource, None)
+    }
+    pub(crate) fn start_directory(
+        &self,
+        id: Uuid,
+        local: LocalSetupApproval,
+        role: Direction,
+        member: &super::directory_history::Member,
+    ) -> Result<oneshot::Receiver<Result<PreparedSetup>>> {
+        self.start(id, local, role, Some(member))
     }
     fn start(
         &self,
         id: Uuid,
         local: LocalSetupApproval,
         role: Direction,
+        directory: Option<&super::directory_history::Member>,
     ) -> Result<oneshot::Receiver<Result<PreparedSetup>>> {
         ensure!(!id.is_nil(), "nil setup round");
         let handle = tokio::runtime::Handle::try_current().context("setup needs Tokio runtime")?;
@@ -296,7 +345,17 @@ impl SetupBackend {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("setup table poisoned"))?;
             ensure!(!state.closed, "setup scope stopped");
-            ensure!(state.entries.len() < HISTORY, "setup history full");
+            if directory.is_none() {
+                ensure!(
+                    !state.directory_history.reserves(&digest)
+                        && state
+                            .entries
+                            .len()
+                            .saturating_sub(state.directory_history.used())
+                            < HISTORY,
+                    "setup history full or directory job needs parent"
+                );
+            }
             ensure!(
                 state.entries.values().filter(|e| e.active).count() < self.inner.capacity,
                 "setup active capacity full"
@@ -309,6 +368,21 @@ impl SetupBackend {
             );
             let (cancel, (tx, rx), (result_tx, result_rx)) =
                 (CancelToken::new(), mpsc::channel(INBOX), oneshot::channel());
+            if let Some(member) = directory {
+                if let Some(previous) = state.directory_history.previous(member) {
+                    let e = state
+                        .entries
+                        .get(&previous)
+                        .context("directory prior setup missing")?;
+                    ensure!(
+                        !e.active
+                            && e.snapshot.phase == SetupPhase::PreparedLocally
+                            && e.snapshot.failure.is_none(),
+                        "directory prior setup failed or not drained"
+                    );
+                }
+                state.directory_history.admit(member, id, &local.proposal)?;
+            }
             state.jobs.insert(digest);
             state.bindings.insert(binding);
             state.entries.insert(
@@ -380,15 +454,7 @@ impl SetupBackend {
         Ok(true)
     }
     pub fn receive(&self, raw: &str) -> Result<()> {
-        ensure!(raw.len() <= MAX_ENVELOPE, "setup envelope too large");
-        let frame: Incoming = serde_json::from_str(raw)?;
-        ensure!(
-            frame.kind == "fleetSetup"
-                && !frame.id.is_nil()
-                && frame.payload.len() <= MAX_SETUP_MESSAGE,
-            "invalid setup envelope"
-        );
-        device_digest(&frame.from_device)?;
+        let frame = Incoming::decode(raw)?;
         let mut state = self
             .inner
             .state

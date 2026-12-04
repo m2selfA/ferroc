@@ -1,4 +1,6 @@
 use super::*;
+#[path = "cooperative_mcp_tests.rs"]
+mod cooperative_tests;
 use crate::{
     config::Policy,
     fleet::{
@@ -605,6 +607,95 @@ async fn spent_recovery_is_refused_before_registering_a_task() {
     runtime.shutdown().await;
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn bound_mcp_recovery_cancel_before_handoff_persists_and_blocks_restart_after_reopen() {
+    let (root, old, runtime, round) = fixture();
+    let (_, _, approval) = old.rounds().unwrap().into_iter().next().unwrap();
+    let grant = approval.proposal;
+    let lineage = Uuid::new_v4();
+    let path = root.path().join("setup.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let item = &mut value["rounds"][0];
+    item["job"]["transferId"] = json!(Uuid::new_v4());
+    item["job"]["fileId"] = json!(Uuid::new_v4());
+    item["job"]["idempotencyKey"] = json!(format!("resume-op-v1:{}:1", lineage.simple()));
+    for key in [
+        "sourceSession",
+        "targetSession",
+        "authorizationId",
+        "keyEpoch",
+    ] {
+        item[key] = json!(Uuid::new_v4());
+    }
+    item["recovery"] = json!({
+        "oldJob": grant.job(),
+        "checkpoint": {
+            "version": 1, "bytes": 3, "sha256": Sha256::digest(b"abc").to_vec(),
+            "job_digest": grant.job().digest().unwrap(), "grant_digest": grant.digest(),
+            "binding": grant.grant().binding, "revision": 3
+        },
+        "maxPrefixBytes": 3,
+        "retainJobDeadline": true,
+        "lineageId": lineage,
+        "generation": 1
+    });
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let provision = Arc::new(SetupProvision::load(&path, "dev-a").unwrap());
+    let recovery = provision.recovery(round).unwrap().clone();
+    let source_db = provision
+        .transfer()
+        .unwrap()
+        .source_task_db()
+        .unwrap()
+        .to_path_buf();
+    runtime.open_fleet_mcp(provision, 4).unwrap();
+    let mcp = runtime.fleet_mcp().unwrap().unwrap();
+    let input = recovery
+        .source_history_input(&mcp.rounds.source(round).unwrap().proposal)
+        .unwrap();
+    let task = mcp.send_file(round, Duration::from_secs(30)).unwrap();
+    // Cancel before any owner handoff or network DATA begins.
+    assert!(mcp.cancel(task).unwrap());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), mcp.wait_current_completion(task))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let journal = mcp.source_task_journal.as_ref().unwrap();
+    let row = journal.get_recovery(lineage, 1).unwrap().unwrap();
+    assert_eq!(
+        row.phase,
+        crate::fleet::source_task_journal::SourceRecoveryPhase::CancelledLocally
+    );
+    assert_eq!(row.new_job_digest, input.new_job_digest);
+    assert!(!mcp.get(task).unwrap().remote_cleanup_confirmed);
+    drop(mcp);
+    runtime.shutdown().await;
+    drop(runtime);
+    // Reopening the same source DB in a fresh Runtime still refuses restarting or advancing.
+    let reopened = crate::fleet::source_task_journal::SourceTaskJournal::open(&source_db).unwrap();
+    assert!(reopened.check_recovery_start(&input).is_err());
+    let mut next = input.clone();
+    next.generation = 2;
+    next.old_job_digest = input.new_job_digest;
+    next.old_transfer_id = input.new_transfer_id;
+    next.old_file_id = input.new_file_id;
+    next.old_idempotency_key = input.new_idempotency_key.clone();
+    next.new_transfer_id = Uuid::new_v4();
+    next.new_file_id = Uuid::new_v4();
+    next.new_job_digest = [88; 32];
+    next.new_idempotency_key = format!("resume-op-v1:{}:2", lineage.simple());
+    assert!(
+        reopened
+            .check_recovery_start(&next)
+            .unwrap_err()
+            .to_string()
+            .contains("lineage cancelled locally")
+    );
+}
 struct WorkerDropFlag(Arc<std::sync::atomic::AtomicBool>);
 impl Drop for WorkerDropFlag {
     fn drop(&mut self) {

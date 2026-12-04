@@ -20,6 +20,10 @@ pub struct InventoryArgs {
     /// LOCAL root whose stage obligations are checked (repeatable).
     #[arg(long, required = true)]
     root: Vec<PathBuf>,
+    /// Read an existing DB without schema/mode changes and describe local disposal options.
+    /// This plan never recovers owners, deletes files or releases debt.
+    #[arg(long, conflicts_with = "recovery_draft")]
+    disposal_plan: bool,
     /// Explicit LOCAL job digest whose retained prefix is observed, not recovered.
     #[arg(long, requires_all = ["expected_owner", "expected_revision"])]
     recovery_draft: Option<String>,
@@ -49,6 +53,12 @@ pub struct InventoryArgs {
     /// Next proposal DATA chunk (default65536), within the existing protocol cap.
     #[arg(long, requires = "propose_next")]
     next_chunk_bytes: Option<u32>,
+    /// Keep the original job deadline; the new lease must fit without extension.
+    #[arg(long, requires = "propose_next")]
+    retain_job_deadline: bool,
+    /// Bind this step to the explicit lineage and generation across fresh proposals.
+    #[arg(long, requires = "retain_job_deadline")]
+    bind_recovery_operation: bool,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -98,6 +108,10 @@ pub fn run(runtime: &Runtime, args: InventoryArgs) -> Result<Value> {
             "recovery draft needs digest, expected owner and expected revision together"
         ),
     };
+    ensure!(
+        !args.bind_recovery_operation || (args.propose_next && args.retain_job_deadline),
+        "binding a recovery operation requires retaining the original job deadline"
+    );
     let proposal_options = match (
         args.propose_next,
         args.lineage_id,
@@ -105,7 +119,11 @@ pub fn run(runtime: &Runtime, args: InventoryArgs) -> Result<Value> {
         args.next_issued_at_ms,
         args.next_duration_ms,
     ) {
-        (false, None, None, None, None) if args.next_chunk_bytes.is_none() => None,
+        (false, None, None, None, None)
+            if args.next_chunk_bytes.is_none() && !args.retain_job_deadline =>
+        {
+            None
+        }
         (true, Some(lineage_id), Some(generation), Some(issued_at_ms), Some(duration_ms)) => {
             ensure!(
                 selection.is_some(),
@@ -126,6 +144,13 @@ pub fn run(runtime: &Runtime, args: InventoryArgs) -> Result<Value> {
             "next proposal requires propose-next, lineage-id, generation, next-issued-at-ms and next-duration-ms together"
         ),
     };
+    if args.disposal_plan {
+        ensure!(
+            selection.is_none() && proposal_options.is_none(),
+            "disposal plan cannot be combined with a recovery draft or proposal"
+        );
+        return runtime.plan_fleet_disposal(&args.db, &args.root);
+    }
     let host = runtime.open_fleet_host(&args.db, InventoryLimits::default())?;
     let result = (|| -> Result<Value> {
         let report = host.inventory()?;
@@ -187,6 +212,7 @@ pub fn run(runtime: &Runtime, args: InventoryArgs) -> Result<Value> {
                 "revision": row.revision(),
                 "stagePath": stage.map(|s| s.path().display().to_string()),
                 "reservedBytes": stage.map_or(0, |s| s.reserved_bytes()),
+                "disposal": row.disposal(),
                 "hasReceipt": row.receipt().is_some(),
                 "reconciliation": reconciliation,
             }));
@@ -202,8 +228,14 @@ pub fn run(runtime: &Runtime, args: InventoryArgs) -> Result<Value> {
         });
         if let Some(observation) = draft {
             if let Some(options) = proposal_options {
-                out["nextRecoveryProposal"] =
-                    super::recovery_proposal::propose_next(&observation, options)?.to_value();
+                let proposal = if args.bind_recovery_operation {
+                    super::recovery_proposal::propose_for_operation(&observation, options)?
+                } else if args.retain_job_deadline {
+                    super::recovery_proposal::propose_within_old_deadline(&observation, options)?
+                } else {
+                    super::recovery_proposal::propose_next(&observation, options)?
+                };
+                out["nextRecoveryProposal"] = proposal.to_value();
             }
             out["recoveryDraft"] = json!({
                 "authority": false,

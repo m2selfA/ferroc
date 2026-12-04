@@ -1,5 +1,9 @@
 //! Task ownership tests. Cryptographic fixtures are PUBLIC, not peer enrollment.
 use super::*;
+#[path = "cooperative_task_tests.rs"]
+mod cooperative_tests;
+#[path = "directory_capacity_tests.rs"]
+mod directory_capacity_tests;
 use crate::fleet::{
     job::LeaseProfile,
     source::{PeerCommitObservation, SourceEncoder},

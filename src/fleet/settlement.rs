@@ -162,6 +162,7 @@ impl<'h, 'r> ReceiptedCandidate<'h, 'r> {
                     "settlement final object/size changed"
                 );
                 self.inner.inner.inner.inner.records.receive_admission()?;
+                self.inner.inner.verify_mtime()?;
                 let binding = self
                     .inner
                     .inner
@@ -184,6 +185,7 @@ impl<'h, 'r> ReceiptedCandidate<'h, 'r> {
             })?;
             after_sql(&mut self)?;
             check(&mut self, true)?;
+            self.inner.inner.verify_mtime()?;
             ensure!(
                 self.inner.inner.inner.inner.file.metadata()?.len() == total,
                 "settlement final size changed"
@@ -201,6 +203,7 @@ impl<'h, 'r> ReceiptedCandidate<'h, 'r> {
                 .records
                 .seal_control(ControlBody::CommitAck(receipt))?;
             check(&mut self, true)?;
+            self.inner.inner.verify_mtime()?;
             ensure!(
                 self.inner.inner.inner.inner.file.metadata()?.len() == total,
                 "settlement ACK final size changed"

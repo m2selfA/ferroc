@@ -26,6 +26,17 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
+#[cfg(any(windows, target_os = "linux"))]
+struct DirectoryTaskGuard(Option<Arc<super::directory_apply::DirectoryRoundBinding>>);
+#[cfg(any(windows, target_os = "linux"))]
+impl Drop for DirectoryTaskGuard {
+    fn drop(&mut self) {
+        if let Some(binding) = self.0.take() {
+            binding.close();
+        }
+    }
+}
+
 /// One locally approved source round ready to be started on demand.
 pub(crate) struct ApprovedStart {
     pub(crate) round: Uuid,
@@ -120,6 +131,7 @@ mod tests;
 pub(crate) struct McpTransfer {
     runtime: std::sync::Weak<Runtime>,
     tasks: TransferTasks,
+    cooperative_cancel: bool,
     pub(crate) rounds: Arc<super::local_rounds::LocalRoundRegistry>,
     starts_tx: mpsc::UnboundedSender<ApprovedStart>,
     starts_rx: Mutex<Option<mpsc::UnboundedReceiver<ApprovedStart>>>,
@@ -172,8 +184,15 @@ impl McpTransfer {
         runtime: &Arc<Runtime>,
         provision: Arc<SetupProvision>,
         capacity: usize,
+        directory_source: bool,
     ) -> Result<Arc<Self>> {
         ensure!(capacity > 0, "invalid fleet MCP capacity");
+        if directory_source {
+            #[cfg(any(windows, target_os = "linux"))]
+            provision.validate_directory_source_tasks()?;
+            #[cfg(not(any(windows, target_os = "linux")))]
+            anyhow::bail!("directory source tasks unsupported on this platform");
+        }
         let plan = provision.transfer().context("no local transfer plan")?;
         ensure!(plan.mcp(), "MCP transfer not enabled locally");
         #[cfg(any(windows, target_os = "linux"))]
@@ -185,7 +204,7 @@ impl McpTransfer {
         let rounds = provision.local_round_registry();
         let original = rounds.sources()?;
         ensure!(
-            !original.is_empty(),
+            directory_source || !original.is_empty(),
             "MCP transfer needs at least one source round"
         );
         for round in &original {
@@ -198,6 +217,7 @@ impl McpTransfer {
         Ok(Arc::new(Self {
             runtime: Arc::downgrade(runtime),
             tasks: TransferTasks::new(capacity.min(8))?,
+            cooperative_cancel: plan.cooperative_cancel(),
             rounds,
             starts_tx,
             starts_rx: Mutex::new(Some(starts_rx)),
@@ -210,13 +230,21 @@ impl McpTransfer {
     pub(crate) fn check_native_source_admission(
         &self,
         proposal: &super::job::ValidatedGrant,
+        scope: Option<&super::transfer_tasks::DirectoryTaskScope>,
     ) -> Result<()> {
         ensure!(
             !self.starts_tx.is_closed(),
             "native source task connection is gone"
         );
-        self.tasks
-            .check_batch(std::slice::from_ref(proposal), Duration::from_millis(1))
+        match scope {
+            Some(scope) => {
+                self.tasks
+                    .check_directory_task(scope, proposal, Duration::from_millis(1))
+            }
+            None => self
+                .tasks
+                .check_batch(std::slice::from_ref(proposal), Duration::from_millis(1)),
+        }
     }
     /// The Runtime installs this SAME table as its lifecycle attachment.
     pub(crate) fn task_table(&self) -> TransferTasks {
@@ -291,44 +319,48 @@ impl McpTransfer {
         let (tx, rx) = oneshot::channel();
         let runtime = self.runtime.clone();
         let recovery = info.recovery.clone();
+        let cooperative = self.cooperative_cancel;
         #[cfg(any(windows, target_os = "linux"))]
         let source_journal = self.source_task_journal.clone();
-        let task = self
-            .tasks
-            .launch(info.proposal.clone(), budget, move |_cancel| async move {
-                let handoff: SourceHandoff =
-                    rx.await.context("transfer owner was never delivered")?;
-                let runtime = runtime.upgrade().context("Runtime gone")?;
-                match (handoff.owner, recovery) {
-                    (SourceOwner::Fresh(owner), None) => {
-                        Box::pin(run_leased_source(
-                            runtime,
-                            *owner,
-                            handoff.token,
-                            handoff.plan,
-                            budget,
-                            handoff.stop,
-                        ))
-                        .await
-                    }
-                    (SourceOwner::Recovery(owner), Some(recovery)) => {
-                        let execution = ResumeExecution::new(recovery);
-                        #[cfg(any(windows, target_os = "linux"))]
-                        let execution = execution.with_source_journal(source_journal);
-                        Box::pin(run_resumed_source(
-                            runtime,
-                            *owner,
-                            handoff.token,
-                            handoff.plan,
-                            execution,
-                            budget,
-                            handoff.stop,
-                        ))
-                        .await
-                    }
-                    _ => anyhow::bail!("MCP source handoff mode mismatch"),
+        #[cfg(any(windows, target_os = "linux"))]
+        let directory_guard = DirectoryTaskGuard(info.directory.clone());
+        let scope = {
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                info.directory.as_ref().and_then(|d| d.task_scope())
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                None
+            }
+        };
+        let task=self.tasks.launch_scoped(info.proposal.clone(),budget,cooperative,scope,move|cancel|async move {
+            #[cfg(any(windows,target_os="linux"))]
+            let _directory_guard=directory_guard;
+            let handoff:SourceHandoff=if cooperative {
+                tokio::select!{biased;_=cancel.wait()=>anyhow::bail!("cancelled before source handoff"), result=rx=>result.context("transfer owner was never delivered")?}
+            }else{rx.await.context("transfer owner was never delivered")?};
+            let runtime=runtime.upgrade().context("Runtime gone")?;
+            match (handoff.owner,recovery) {
+                (SourceOwner::Fresh(owner),None) if cooperative=>{
+                    Box::pin(super::transport_driver::run_leased_source_cooperative(runtime,*owner,handoff.token,handoff.plan,budget,handoff.stop,cancel)).await
                 }
-            })?;
+                (SourceOwner::Fresh(owner),None)=>{
+                    Box::pin(run_leased_source(runtime,*owner,handoff.token,handoff.plan,budget,handoff.stop)).await.map(super::relay_io::SourceStopOutcome::Completed)
+                }
+                (SourceOwner::Recovery(owner),Some(recovery))=>{
+                    let execution=ResumeExecution::new(recovery);
+                    #[cfg(any(windows,target_os="linux"))]
+                    let execution=execution.with_source_journal(source_journal);
+                    if cooperative {
+                        Box::pin(super::transport_driver::run_resumed_source_cooperative(runtime,*owner,handoff.token,handoff.plan,execution.with_cooperative_cancel(cancel),budget,handoff.stop)).await
+                    }else{
+                        Box::pin(run_resumed_source(runtime,*owner,handoff.token,handoff.plan,execution,budget,handoff.stop)).await.map(super::relay_io::SourceStopOutcome::Completed)
+                    }
+                }
+                _=>anyhow::bail!("MCP source handoff mode mismatch"),
+            }
+        })?;
         ensure!(
             self.waiters
                 .lock()
@@ -369,6 +401,15 @@ impl McpTransfer {
         for round in rounds {
             ensure!(!active.contains_key(round), "round already started");
             let info = self.rounds.source(*round)?;
+            #[cfg(any(windows, target_os = "linux"))]
+            if let Some(directory) = &info.directory {
+                let runtime = self.runtime.upgrade().context("Runtime gone")?;
+                directory.check(
+                    &runtime,
+                    &info.proposal,
+                    super::setup_config::RoleFile::Source,
+                )?;
+            }
             if info.recovery.is_some() {
                 #[cfg(any(windows, target_os = "linux"))]
                 {
@@ -385,6 +426,19 @@ impl McpTransfer {
                 anyhow::bail!("MCP recovery unsupported");
             }
             grants.push(info.proposal.clone());
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        for round in rounds {
+            let info = self.rounds.source(*round)?;
+            if let Some(scope) = info.directory.as_ref().and_then(|d| d.task_scope()) {
+                ensure!(
+                    rounds.len() == 1,
+                    "directory tasks use sequential source coordinator, not legacy round batches"
+                );
+                return self
+                    .tasks
+                    .check_directory_task(scope, &info.proposal, budget);
+            }
         }
         self.tasks.check_batch(&grants, budget)
     }
@@ -529,21 +583,44 @@ impl McpTransfer {
     }
     /// Observe only this Runtime's retained task table, never historical DTOs.
     /// The session tracks this observer in its existing transfer JoinSet.
+    #[cfg(test)]
     pub(crate) async fn wait_current_completion(
         &self,
         task: Uuid,
     ) -> Result<super::source::PeerCommitObservation> {
+        match self.wait_current_outcome(task).await? {
+            super::transport_driver::TransferOutcome::SourceObserved(o) => Ok(*o),
+            _ => anyhow::bail!("test completion observer requires a receipt"),
+        }
+    }
+    pub(crate) async fn wait_current_outcome(
+        &self,
+        task: Uuid,
+    ) -> Result<super::transport_driver::TransferOutcome> {
         let snapshot = self.tasks.wait(task).await?;
         ensure!(
             snapshot.observation_scope == TaskObservationScope::CurrentRuntime
-                && snapshot.source_history.is_none()
-                && snapshot.phase == super::transfer_tasks::TaskPhase::PeerReportedCompleted
-                && snapshot.failure.is_none(),
-            "MCP source task did not complete locally"
+                && snapshot.source_history.is_none(),
+            "MCP task requires current Runtime observation"
         );
-        snapshot
-            .peer_observation
-            .context("MCP source task has no live peer observation")
+        if snapshot.phase == super::transfer_tasks::TaskPhase::PeerReportedCompleted
+            && snapshot.failure.is_none()
+        {
+            return snapshot
+                .peer_observation
+                .map(|o| super::transport_driver::TransferOutcome::SourceObserved(Box::new(o)))
+                .context("MCP source task has no live peer observation");
+        }
+        if self.cooperative_cancel
+            && snapshot.phase == super::transfer_tasks::TaskPhase::Interrupted
+            && snapshot.failure == Some(super::transfer_tasks::TaskFailure::LocalStop)
+            && let Some(o) = snapshot.peer_stop_observation
+        {
+            return Ok(
+                super::transport_driver::TransferOutcome::SourceStoppedRetained(Box::new(o)),
+            );
+        }
+        anyhow::bail!("MCP source task did not complete or authenticate peer stop")
     }
     /// Setup failed or the owner never became usable: drop the waiter so the
     /// task reports failure instead of hanging.
@@ -571,6 +648,7 @@ impl McpTransfer {
             peer_reported_coverage_bytes: history.peer_reported_coverage_bytes,
             peer_reported_committed_bytes: history.peer_reported_committed_bytes,
             peer_observation: None,
+            peer_stop_observation: None,
             failure: history.failure,
             remote_cleanup_confirmed: history.remote_cleanup_confirmed,
             source_history: Some(history),
@@ -604,6 +682,24 @@ impl McpTransfer {
         }
         anyhow::bail!("unknown source task job")
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    fn record_bound_cancel(&self, round: Uuid) {
+        let Ok(info) = self.rounds.source(round) else {
+            return;
+        };
+        let Some(recovery) = info.recovery.as_ref() else {
+            return;
+        };
+        let Ok(true) = recovery.bound_operation(&info.proposal) else {
+            return;
+        };
+        let Some(journal) = self.source_task_journal.as_ref() else {
+            return;
+        };
+        if let Ok(input) = recovery.source_history_input(&info.proposal) {
+            let _ = journal.record_local_cancel(&input);
+        }
+    }
     pub(crate) fn cancel(&self, id: Uuid) -> Result<bool> {
         let cancelled = self.tasks.request_cancel(id)?;
         if cancelled {
@@ -618,6 +714,8 @@ impl McpTransfer {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("MCP transfer registry poisoned"))?
                     .remove(&round);
+                #[cfg(any(windows, target_os = "linux"))]
+                self.record_bound_cancel(round);
             }
         }
         Ok(cancelled)
@@ -644,6 +742,10 @@ impl McpTransfer {
             .map_err(|_| anyhow::anyhow!("MCP transfer registry poisoned"))?
             .remove(&round)
             .is_some();
+        #[cfg(any(windows, target_os = "linux"))]
+        if cancelled {
+            self.record_bound_cancel(round);
+        }
         Ok(cancelled)
     }
     /// Cancel every task of one sequential batch that has not settled. Later

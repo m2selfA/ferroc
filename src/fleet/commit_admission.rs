@@ -66,8 +66,25 @@ pub(super) fn no_wait<T>(
 /// ```
 pub struct CommitCandidate<'h, 'r> {
     inner: SealedReceiver<'h, 'r>,
+    #[cfg(any(windows, target_os = "linux"))]
+    mtime: Option<crate::fleet::file_mtime::FileMtime>,
 }
 impl CommitCandidate<'_, '_> {
+    #[cfg(any(windows, target_os = "linux"))]
+    fn verify_mtime(&self) -> Result<()> {
+        if let Some(mtime) = self.mtime {
+            mtime.verify(&self.inner.inner.file)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(super) fn test_override_mtime(
+        &self,
+        value: crate::fleet::file_mtime::FileMtime,
+    ) -> Result<()> {
+        value.apply(&self.inner.inner.file)
+    }
     #[cfg(test)]
     pub(super) fn test_expire(&mut self) {
         self.inner.inner.records.test_expire();
@@ -107,6 +124,24 @@ impl<'h, 'r> SealedReceiver<'h, 'r> {
     /// Keep the original live lease/File/host operation. No publication or resume.
     pub fn prepare_commit(self) -> Result<CommitCandidate<'h, 'r>> {
         self.prepare_between(|_, _| Ok(()), |_| Ok(()))
+    }
+
+    /// Local opt-in for this live target owner. No timestamp is imported from
+    /// DATA, stored in a receipt, or interpreted as evidence of content.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn prepare_commit_with_mtime(
+        self,
+        mtime: crate::fleet::file_mtime::FileMtime,
+    ) -> Result<CommitCandidate<'h, 'r>> {
+        ensure!(
+            self.inner
+                .required_mtime
+                .is_none_or(|required| required == mtime),
+            "native mtime differs from required directory mtime"
+        );
+        let mut owner = self.prepare_commit()?;
+        owner.mtime = Some(mtime);
+        Ok(owner)
     }
 
     /// Consume a live sealed receiver, freshly hash under Runtime's actual gate,
@@ -211,7 +246,11 @@ impl<'h, 'r> SealedReceiver<'h, 'r> {
             Ok(())
         })();
         match result {
-            Ok(()) => Ok(CommitCandidate { inner: self }),
+            Ok(()) => Ok(CommitCandidate {
+                #[cfg(any(windows, target_os = "linux"))]
+                mtime: self.inner.required_mtime,
+                inner: self,
+            }),
             Err(error) => {
                 self.inner.revoke();
                 Err(error)

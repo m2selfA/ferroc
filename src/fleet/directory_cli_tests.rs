@@ -17,6 +17,7 @@ fn args(source: &Path, target: &Path, allow: bool) -> DirectoryArgs {
             allow_planned_directories: allow,
             view: ViewArgs {
                 exclude_subtree: Vec::new(),
+                include_directory_mtime: false,
                 max_hashed_bytes: 8 * 1024 * 1024,
                 page_entries: 256,
                 page_bytes: 64 * 1024,

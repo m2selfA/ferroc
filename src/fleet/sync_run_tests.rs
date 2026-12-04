@@ -99,12 +99,104 @@ fn failure_blocks_the_run_and_keeps_history() {
     assert_eq!(run.failed_count(), 1);
     assert_eq!(run.settled_bytes(), 3);
     assert_eq!(run.failure().unwrap().path, "b.bin");
+    assert_eq!(
+        run.retry_disposition(),
+        Some(RetryDisposition::ReconcileBeforeResend)
+    );
     assert!(run.start_next().is_err());
     assert!(run.settle(&receipt(5, 2)).is_err());
     // No revival path exists in this ledger.
     assert!(run.start_next().is_err());
     assert_eq!(run.settled_count(), 1);
 }
+#[test]
+fn retry_batch_selects_only_explicitly_unadmitted_files() {
+    let plan = plan(&[("a.bin", 3), ("b.bin", 5), ("c.bin", 7)]);
+    let states = vec![
+        ("a.bin".to_string(), RetryFileState::Settled),
+        ("b.bin".to_string(), RetryFileState::RetryableUnadmitted),
+        ("c.bin".to_string(), RetryFileState::Settled),
+    ];
+    let selected = select_retry_batch(&plan, &states).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].path, "b.bin");
+    assert_eq!(selected[0].bytes, 5);
+    assert_eq!(selected[0].sha256, [2; 32]);
+    assert_eq!(
+        selected[0].original_job_digest,
+        plan.files()[1].job_digest().unwrap()
+    );
+}
+
+#[test]
+fn retry_batch_rejects_unknown_or_reconcile_required_state() {
+    let plan = plan(&[("a.bin", 3), ("b.bin", 5)]);
+    for state in [RetryFileState::Unknown, RetryFileState::ReconcileRequired] {
+        let states = vec![
+            ("a.bin".to_string(), state),
+            ("b.bin".to_string(), RetryFileState::Settled),
+        ];
+        assert!(select_retry_batch(&plan, &states).is_err());
+    }
+}
+
+#[test]
+fn retry_batch_rejects_path_drift_and_duplicate_state() {
+    let plan = plan(&[("a.bin", 3), ("b.bin", 5)]);
+    assert!(
+        select_retry_batch(
+            &plan,
+            &[
+                ("b.bin".into(), RetryFileState::RetryableUnadmitted),
+                ("b.bin".into(), RetryFileState::Settled),
+            ],
+        )
+        .is_err()
+    );
+    assert!(
+        select_retry_batch(
+            &plan,
+            &[
+                ("a.bin".into(), RetryFileState::RetryableUnadmitted),
+                ("c.bin".into(), RetryFileState::Settled),
+            ],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn pre_data_failure_exposes_fresh_approval_without_reopening_the_ledger() {
+    let plan = plan(&[("a.bin", 3), ("b.bin", 5)]);
+    let mut run = RunLedger::new(&plan);
+    run.start_next().unwrap();
+    run.fail_with(RetryDisposition::FreshApproval, "no target admission")
+        .unwrap();
+    assert_eq!(
+        run.retry_disposition(),
+        Some(RetryDisposition::FreshApproval)
+    );
+    assert_eq!(run.status().failed, 1);
+    assert!(run.start_next().is_err());
+}
+
+#[test]
+fn post_prepare_failure_requires_reconciliation_before_resend() {
+    let plan = plan(&[("a.bin", 3), ("b.bin", 5)]);
+    let mut run = RunLedger::new(&plan);
+    run.start_next().unwrap();
+    run.fail_with(
+        RetryDisposition::ReconcileBeforeResend,
+        "target stage may exist",
+    )
+    .unwrap();
+    assert_eq!(
+        run.retry_disposition(),
+        Some(RetryDisposition::ReconcileBeforeResend)
+    );
+    assert!(run.start_next().is_err());
+}
+
 #[test]
 fn fail_requires_a_flight_and_a_reason() {
     let plan = plan(&[("a.bin", 3)]);

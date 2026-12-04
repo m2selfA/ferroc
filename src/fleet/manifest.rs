@@ -5,7 +5,7 @@
 //! not measurements. Exact UTF-8 keys are NOT proof of distinct Windows objects.
 use super::protocol::MAX_FILE_BYTES;
 use anyhow::{Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_ENTRIES: usize = 100_000;
@@ -25,17 +25,22 @@ impl Default for ManifestLimits {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum EntryKind {
     Directory,
+    DirectoryWithMtime {
+        #[serde(rename = "mtimeNs")]
+        mtime_ns: i64,
+    },
     File {
         size: u64,
         mtime_ns: i64,
         sha256: Option<[u8; 32]>,
     },
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestEntry {
     pub path: String,
     pub kind: EntryKind,
@@ -95,7 +100,7 @@ impl Manifest {
         for path in map.keys() {
             for (index, _) in path.match_indices('/') {
                 ensure!(
-                    matches!(map.get(&path[..index]), Some(EntryKind::Directory)),
+                    map.get(&path[..index]).is_some_and(EntryKind::is_directory),
                     "manifest parent missing or not a directory: {}",
                     &path[..index]
                 );
@@ -114,6 +119,10 @@ impl Manifest {
     }
     pub fn path_bytes(&self) -> usize {
         self.path_bytes
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn get(&self, path: &str) -> Option<&EntryKind> {
+        self.entries.get(path)
     }
     pub fn entries(&self) -> impl Iterator<Item = (&str, &EntryKind)> {
         self.entries.iter().map(|(p, k)| (p.as_str(), k))
@@ -161,9 +170,12 @@ pub enum EntryType {
     File,
 }
 impl EntryKind {
+    pub(super) fn is_directory(&self) -> bool {
+        matches!(self, Self::Directory | Self::DirectoryWithMtime { .. })
+    }
     fn entry_type(&self) -> EntryType {
         match self {
-            Self::Directory => EntryType::Directory,
+            Self::Directory | Self::DirectoryWithMtime { .. } => EntryType::Directory,
             Self::File { .. } => EntryType::File,
         }
     }
@@ -298,24 +310,30 @@ pub fn diff(source: &Manifest, target: &Manifest, comparison: Comparison) -> Res
             Some(Difference::BlockedByAncestor { ancestor })
         } else {
             match (entry, target.entries.get(path)) {
-                (EntryKind::Directory, Some(EntryKind::Directory)) => {
+                (
+                    EntryKind::Directory | EntryKind::DirectoryWithMtime { .. },
+                    Some(EntryKind::Directory | EntryKind::DirectoryWithMtime { .. }),
+                ) => {
                     out.matching_directories += 1;
                     None
                 }
-                (EntryKind::Directory, None) => Some(Difference::EnsureDirectory),
-                (EntryKind::Directory, Some(other)) => {
+                (EntryKind::Directory | EntryKind::DirectoryWithMtime { .. }, None) => {
+                    Some(Difference::EnsureDirectory)
+                }
+                (EntryKind::Directory | EntryKind::DirectoryWithMtime { .. }, Some(other)) => {
                     blocked.insert(path.clone());
                     Some(Difference::TypeConflict {
                         source: EntryType::Directory,
                         target: other.entry_type(),
                     })
                 }
-                (EntryKind::File { .. }, Some(EntryKind::Directory)) => {
-                    Some(Difference::TypeConflict {
-                        source: EntryType::File,
-                        target: EntryType::Directory,
-                    })
-                }
+                (
+                    EntryKind::File { .. },
+                    Some(EntryKind::Directory | EntryKind::DirectoryWithMtime { .. }),
+                ) => Some(Difference::TypeConflict {
+                    source: EntryType::File,
+                    target: EntryType::Directory,
+                }),
                 (EntryKind::File { size, sha256, .. }, None) => {
                     if comparison == Comparison::Checksum {
                         required_digest(sha256, "source", path)?;

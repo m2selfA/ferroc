@@ -9,7 +9,7 @@ use super::{
     transfer_tasks::{TaskFailure, TaskPhase, TaskSnapshot},
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Mutex};
@@ -23,6 +23,7 @@ pub(crate) use request_use::{SourceDatabaseBinding, SourceRequestUse};
 // Existing stores stay schema2 until explicit request admission commits.
 const SCHEMA_VERSION: i64 = 2;
 const MAX_BODY_BYTES: usize = 32 * 1024;
+const MAX_RECOVERY_ROWS: i64 = 4096;
 type StoredTaskIdentity = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
 type StoredTaskRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, i64);
 type StoredTaskMatchRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, i64);
@@ -37,6 +38,44 @@ pub(crate) enum SourceRecoveryPhase {
     Started,
     Interrupted,
     PeerReportedCompleted,
+    PeerReportedStoppedRetained,
+    CancelledLocally,
+}
+
+impl SourceRecoveryPhase {
+    fn ensure_successor_allowed(self) -> Result<()> {
+        match self {
+            Self::Started | Self::Interrupted => Ok(()),
+            Self::PeerReportedCompleted => {
+                anyhow::bail!("source recovery lineage already completed")
+            }
+            Self::PeerReportedStoppedRetained => {
+                anyhow::bail!("source recovery lineage stopped with retained stage")
+            }
+            Self::CancelledLocally => {
+                anyhow::bail!("source recovery lineage cancelled locally")
+            }
+        }
+    }
+    fn can_finish_as(self, next: Self) -> bool {
+        match (self, next) {
+            (
+                Self::Started,
+                Self::Interrupted
+                | Self::PeerReportedCompleted
+                | Self::PeerReportedStoppedRetained
+                | Self::CancelledLocally,
+            ) => true,
+            // Local cancel intent is durable before peer outcome arrives; a
+            // subsequent authenticated peer outcome from this same run may
+            // still supersede it, while Interrupted never weakens it.
+            (
+                Self::CancelledLocally,
+                Self::PeerReportedCompleted | Self::PeerReportedStoppedRetained,
+            ) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +113,17 @@ pub(crate) struct SourceRecoveryInput {
     pub(crate) checkpoint_bytes: u64,
     pub(crate) checkpoint_sha256: [u8; 32],
     pub(crate) condition_digest: [u8; 32],
+}
+
+#[derive(Clone, Copy)]
+struct RecoveryJobIdentity {
+    digest: [u8; 32],
+    keys: (Uuid, Uuid),
+}
+impl RecoveryJobIdentity {
+    fn overlaps(self, other: Self) -> bool {
+        self.digest == other.digest || self.keys == other.keys
+    }
 }
 
 /// Historical source-side observation. It contains no path, token, lease owner,
@@ -320,6 +370,12 @@ impl SourceTaskJournal {
                 && input.old_idempotency_key != input.new_idempotency_key,
             "source recovery reuses old job identities"
         );
+        super::recovery_proposal::validate_operation_keys(
+            &input.old_idempotency_key,
+            &input.new_idempotency_key,
+            input.lineage_id,
+            input.generation,
+        )?;
         Ok(())
     }
 
@@ -405,16 +461,93 @@ impl SourceTaskJournal {
         Ok(())
     }
 
+    fn verify_recovery_write(
+        conn: &Connection,
+        history: &SourceRecoveryHistory,
+        body: &[u8],
+        hash: &[u8],
+    ) -> Result<()> {
+        let matches: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ferroc_source_recoveries_v1
+             WHERE lineage_id=?1 AND generation=?2 AND revision=?3 AND body=?4 AND body_sha256=?5)",
+            rusqlite::params![
+                history.lineage_id.as_bytes().as_slice(),
+                i64::try_from(history.generation)?,
+                i64::try_from(history.revision)?,
+                body,
+                hash,
+            ],
+            |r| r.get(0),
+        )?;
+        ensure!(matches, "source recovery write readback mismatch");
+        Ok(())
+    }
+
+    // The existing schemas store identities in hash-checked row bodies. Bound both
+    // row count and allocation, and refuse rather than truncate on exhaustion.
+    fn check_recovery_identity_reuse(conn: &Connection, input: &SourceRecoveryInput) -> Result<()> {
+        let old = RecoveryJobIdentity {
+            digest: input.old_job_digest,
+            keys: (input.old_transfer_id, input.old_file_id),
+        };
+        let new = RecoveryJobIdentity {
+            digest: input.new_job_digest,
+            keys: (input.new_transfer_id, input.new_file_id),
+        };
+        let mut stmt = conn.prepare(
+            "SELECT CASE WHEN length(lineage_id)=16 THEN lineage_id END,generation,
+             CASE WHEN length(body)<=32768 THEN body END,
+             CASE WHEN length(body_sha256)=32 THEN body_sha256 END,revision
+             FROM ferroc_source_recoveries_v1 LIMIT ?1",
+        )?;
+        let mut rows = stmt.query([MAX_RECOVERY_ROWS])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            let lineage = Uuid::from_slice(row.get_ref(0)?.as_blob()?)?;
+            let generation = u64::try_from(row.get::<_, i64>(1)?)?;
+            let history =
+                Self::recovery_row(lineage, generation, (row.get(2)?, row.get(3)?, row.get(4)?))?;
+            ensure!(
+                !lineage.is_nil() && generation > 0 && history.revision > 0,
+                "source recovery identity history invalid"
+            );
+            let used = [
+                RecoveryJobIdentity {
+                    digest: history.old_job_digest,
+                    keys: (history.old_transfer_id, history.old_file_id),
+                },
+                RecoveryJobIdentity {
+                    digest: history.new_job_digest,
+                    keys: (history.new_transfer_id, history.new_file_id),
+                },
+            ];
+            ensure!(
+                !used.iter().any(
+                    |&id| new.overlaps(id) || (lineage != input.lineage_id && old.overlaps(id))
+                ),
+                "source recovery job identity already recorded"
+            );
+        }
+        ensure!(
+            count < MAX_RECOVERY_ROWS,
+            "source recovery journal capacity exhausted; no history evicted"
+        );
+        Ok(())
+    }
+
     /// Read the latest indexed lineage row; an unused older generation is not
     /// an invitation to fork history after a later row already exists.
     fn previous_recovery(
-        db: &FencedConnection,
+        conn: &Connection,
         input: &SourceRecoveryInput,
     ) -> Result<Option<SourceRecoveryHistory>> {
-        let row: Option<StoredRecoveryHead> = db
-            .connection
+        let row: Option<StoredRecoveryHead> = conn
             .query_row(
-                "SELECT generation,body,body_sha256,revision FROM ferroc_source_recoveries_v1
+                "SELECT generation,
+                 CASE WHEN length(body)<=32768 THEN body END,
+                 CASE WHEN length(body_sha256)=32 THEN body_sha256 END,revision
+                 FROM ferroc_source_recoveries_v1
              WHERE lineage_id=?1 ORDER BY generation DESC LIMIT 1",
                 [input.lineage_id.as_bytes().as_slice()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -438,10 +571,7 @@ impl SourceTaskJournal {
                     .context("source recovery generation overflow")?,
             "source recovery generation already recorded or not next"
         );
-        ensure!(
-            previous.phase != SourceRecoveryPhase::PeerReportedCompleted,
-            "source recovery lineage already completed"
-        );
+        previous.phase.ensure_successor_allowed()?;
         ensure!(
             input.old_job_digest == previous.new_job_digest
                 && input.old_transfer_id == previous.new_transfer_id
@@ -472,7 +602,10 @@ impl SourceTaskJournal {
             .lock()
             .map_err(|_| anyhow::anyhow!("source task journal poisoned"))?;
         db.fence.check_connection(&db.connection)?;
-        Self::previous_recovery(&db, input)?;
+        let tx = db.connection.unchecked_transaction()?;
+        Self::previous_recovery(&tx, input)?;
+        Self::check_recovery_identity_reuse(&tx, input)?;
+        tx.commit()?;
         db.fence.check_connection(&db.connection)?;
         Ok(())
     }
@@ -489,11 +622,14 @@ impl SourceTaskJournal {
             .lock()
             .map_err(|_| anyhow::anyhow!("source task journal poisoned"))?;
         db.fence.check_connection(&db.connection)?;
-        let previous_history = Self::previous_recovery(&db, input)?;
         let (history, body, body_sha256) =
             Self::recovery_body(input, SourceRecoveryPhase::Started, 1)?;
-        let tx = db.connection.transaction()?;
-        if let Some(previous) =
+        let tx = db
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous_history = Self::previous_recovery(&tx, input)?;
+        Self::check_recovery_identity_reuse(&tx, input)?;
+        let handoff = if let Some(previous) =
             previous_history.filter(|history| history.phase == SourceRecoveryPhase::Started)
         {
             let revision = previous
@@ -525,21 +661,168 @@ impl SourceTaskJournal {
                 )? == 1,
                 "source recovery crash handoff update lost"
             );
+            Some((interrupted, previous_body, previous_sha256))
+        } else {
+            None
+        };
+        ensure!(
+            tx.execute(
+                "INSERT INTO ferroc_source_recoveries_v1(lineage_id,generation,revision,body,body_sha256)
+                 VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![
+                    input.lineage_id.as_bytes().as_slice(),
+                    i64::try_from(input.generation).context("source recovery generation too large")?,
+                    1i64,
+                    body,
+                    body_sha256.as_slice(),
+                ],
+            )? == 1,
+            "source recovery generation insert lost"
+        );
+        // Confirm both rows after the final write, before either can commit.
+        Self::verify_recovery_write(&tx, &history, &body, &body_sha256)?;
+        if let Some((previous, body, hash)) = &handoff {
+            Self::verify_recovery_write(&tx, previous, body, hash.as_slice())?;
         }
-        tx.execute(
-            "INSERT INTO ferroc_source_recoveries_v1(lineage_id,generation,revision,body,body_sha256)
-             VALUES(?1,?2,?3,?4,?5)",
-            rusqlite::params![
-                input.lineage_id.as_bytes().as_slice(),
-                i64::try_from(input.generation).context("source recovery generation too large")?,
-                1i64,
-                body,
-                body_sha256.as_slice(),
-            ],
-        )?;
         tx.commit()?;
         db.fence.check_connection(&db.connection)?;
         Ok(history)
+    }
+
+    /// Record an explicit local cancel for a bound recovery step. If this step
+    /// was not yet started, reserve it directly as `CancelledLocally` under the
+    /// same checks; if `Started`, close it as `CancelledLocally`. Does not
+    /// rewrite a completed, peer-stopped, interrupted or already-cancelled row
+    /// and never claims peer state or cleanup.
+    pub(crate) fn record_local_cancel(
+        &self,
+        input: &SourceRecoveryInput,
+    ) -> Result<Option<SourceRecoveryHistory>> {
+        Self::validate_recovery_input(input)?;
+        ensure!(
+            super::recovery_proposal::validate_operation_keys(
+                &input.old_idempotency_key,
+                &input.new_idempotency_key,
+                input.lineage_id,
+                input.generation,
+            )?,
+            "source cancel history requires a bound recovery operation"
+        );
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("source task journal poisoned"))?;
+        db.fence.check_connection(&db.connection)?;
+        let tx = db
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<StoredRecoveryRow> = tx
+            .query_row(
+                "SELECT body,body_sha256,revision FROM ferroc_source_recoveries_v1
+                 WHERE lineage_id=?1 AND generation=?2",
+                rusqlite::params![
+                    input.lineage_id.as_bytes().as_slice(),
+                    i64::try_from(input.generation)
+                        .context("source recovery generation too large")?,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some(row) = existing {
+            let current = Self::recovery_row(input.lineage_id, input.generation, row)?;
+            Self::ensure_recovery_identity(input, &current)?;
+            if current.phase != SourceRecoveryPhase::Started {
+                tx.commit()?;
+                db.fence.check_connection(&db.connection)?;
+                return Ok(None);
+            }
+            let revision = current
+                .revision
+                .checked_add(1)
+                .context("source recovery revision overflow")?;
+            let (history, body, body_sha256) =
+                Self::recovery_body(input, SourceRecoveryPhase::CancelledLocally, revision)?;
+            ensure!(
+                tx.execute(
+                    "UPDATE ferroc_source_recoveries_v1 SET revision=?1,body=?2,body_sha256=?3
+                     WHERE lineage_id=?4 AND generation=?5",
+                    rusqlite::params![
+                        i64::try_from(revision).context("source recovery revision too large")?,
+                        body,
+                        body_sha256.as_slice(),
+                        input.lineage_id.as_bytes().as_slice(),
+                        i64::try_from(input.generation)
+                            .context("source recovery generation too large")?,
+                    ],
+                )? == 1,
+                "source recovery cancel update lost"
+            );
+            Self::verify_recovery_write(&tx, &history, &body, &body_sha256)?;
+            tx.commit()?;
+            db.fence.check_connection(&db.connection)?;
+            return Ok(Some(history));
+        }
+        let previous_history = Self::previous_recovery(&tx, input)?;
+        Self::check_recovery_identity_reuse(&tx, input)?;
+        let handoff = if let Some(previous) =
+            previous_history.filter(|history| history.phase == SourceRecoveryPhase::Started)
+        {
+            let revision = previous
+                .revision
+                .checked_add(1)
+                .context("source recovery revision overflow")?;
+            let mut interrupted = previous;
+            interrupted.phase = SourceRecoveryPhase::Interrupted;
+            interrupted.revision = revision;
+            let previous_body = serde_json::to_vec(&interrupted)?;
+            ensure!(
+                previous_body.len() <= MAX_BODY_BYTES,
+                "source recovery history exceeds limit"
+            );
+            let previous_sha256 = Sha256::digest(&previous_body);
+            ensure!(
+                tx.execute(
+                    "UPDATE ferroc_source_recoveries_v1
+                     SET revision=?1,body=?2,body_sha256=?3
+                     WHERE lineage_id=?4 AND generation=?5",
+                    rusqlite::params![
+                        i64::try_from(revision).context("source recovery revision too large")?,
+                        previous_body,
+                        previous_sha256.as_slice(),
+                        input.lineage_id.as_bytes().as_slice(),
+                        i64::try_from(input.generation - 1)
+                            .context("source recovery generation underflow")?,
+                    ],
+                )? == 1,
+                "source recovery crash handoff update lost"
+            );
+            Some((interrupted, previous_body, previous_sha256))
+        } else {
+            None
+        };
+        let (history, body, body_sha256) =
+            Self::recovery_body(input, SourceRecoveryPhase::CancelledLocally, 1)?;
+        ensure!(
+            tx.execute(
+                "INSERT INTO ferroc_source_recoveries_v1(lineage_id,generation,revision,body,body_sha256)
+                 VALUES(?1,?2,?3,?4,?5)",
+                rusqlite::params![
+                    input.lineage_id.as_bytes().as_slice(),
+                    i64::try_from(input.generation).context("source recovery generation too large")?,
+                    1i64,
+                    body,
+                    body_sha256.as_slice(),
+                ],
+            )? == 1,
+            "source recovery cancel insert lost"
+        );
+        Self::verify_recovery_write(&tx, &history, &body, &body_sha256)?;
+        if let Some((previous, body, hash)) = &handoff {
+            Self::verify_recovery_write(&tx, previous, body, hash.as_slice())?;
+        }
+        tx.commit()?;
+        db.fence.check_connection(&db.connection)?;
+        Ok(Some(history))
     }
 
     /// Close only the matching Started generation. This is a historical source
@@ -553,17 +836,37 @@ impl SourceTaskJournal {
         ensure!(
             matches!(
                 phase,
-                SourceRecoveryPhase::Interrupted | SourceRecoveryPhase::PeerReportedCompleted
+                SourceRecoveryPhase::Interrupted
+                    | SourceRecoveryPhase::PeerReportedCompleted
+                    | SourceRecoveryPhase::PeerReportedStoppedRetained
+                    | SourceRecoveryPhase::CancelledLocally
             ),
             "invalid source recovery terminal phase"
         );
+        if matches!(
+            phase,
+            SourceRecoveryPhase::PeerReportedStoppedRetained
+                | SourceRecoveryPhase::CancelledLocally
+        ) {
+            ensure!(
+                super::recovery_proposal::validate_operation_keys(
+                    &input.old_idempotency_key,
+                    &input.new_idempotency_key,
+                    input.lineage_id,
+                    input.generation,
+                )?,
+                "source stop history requires a bound recovery operation"
+            );
+        }
         let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("source task journal poisoned"))?;
         db.fence.check_connection(&db.connection)?;
-        let row: StoredRecoveryRow = db
+        let tx = db
             .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: StoredRecoveryRow = tx
             .query_row(
                 "SELECT body,body_sha256,revision FROM ferroc_source_recoveries_v1
                  WHERE lineage_id=?1 AND generation=?2",
@@ -577,7 +880,7 @@ impl SourceTaskJournal {
         let current = Self::recovery_row(input.lineage_id, input.generation, row)?;
         Self::ensure_recovery_identity(input, &current)?;
         ensure!(
-            current.phase == SourceRecoveryPhase::Started,
+            current.phase.can_finish_as(phase),
             "source recovery generation already finished"
         );
         let revision = current
@@ -585,7 +888,6 @@ impl SourceTaskJournal {
             .checked_add(1)
             .context("source recovery revision overflow")?;
         let (history, body, body_sha256) = Self::recovery_body(input, phase, revision)?;
-        let tx = db.connection.transaction()?;
         ensure!(
             tx.execute(
                 "UPDATE ferroc_source_recoveries_v1 SET revision=?1,body=?2,body_sha256=?3
@@ -601,6 +903,7 @@ impl SourceTaskJournal {
             )? == 1,
             "source recovery terminal update lost"
         );
+        Self::verify_recovery_write(&tx, &history, &body, &body_sha256)?;
         tx.commit()?;
         db.fence.check_connection(&db.connection)?;
         Ok(history)
@@ -1161,6 +1464,47 @@ pub(crate) struct SourceRecoverySelection {
     pub history_rows: usize,
     pub history_digest: [u8; 32],
 }
+fn verify_source_recovery_observation_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let versions: Vec<(i64, i64)> = {
+        let mut q = tx
+            .prepare("SELECT id,schema_version FROM ferroc_source_task_meta_v1 LIMIT 2")
+            .context("source observation requires existing schema2")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    ensure!(
+        versions == [(1, SCHEMA_VERSION)] || versions == [(1, REQUEST_SCHEMA)],
+        "source observation requires existing schema2/3;no upgrade performed"
+    );
+    verify_request_schema(tx).map(|_| ())
+}
+
+/// Checks the specified lineage in an existing fenced source journal. Absence
+/// here does not prove that the job never ran or that another lineage is absent.
+pub(crate) fn preview_initial_source_recovery(
+    path: &Path,
+    input: &SourceRecoveryInput,
+) -> Result<()> {
+    SourceTaskJournal::validate_recovery_input(input)?;
+    ensure!(
+        input.generation == 1,
+        "source bootstrap requires generation one"
+    );
+    let db = OwnerFence::acquire(path)?.open_observation_connection()?;
+    db.fence.check_connection(&db.connection)?;
+    let tx = db.connection.unchecked_transaction()?;
+    verify_source_recovery_observation_schema(&tx)?;
+    let recorded: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ferroc_source_recoveries_v1 WHERE lineage_id=?1)",
+        [input.lineage_id.as_bytes().as_slice()],
+        |row| row.get(0),
+    )?;
+    ensure!(!recorded, "source bootstrap lineage already recorded");
+    SourceTaskJournal::check_recovery_identity_reuse(&tx, input)?;
+    tx.commit()?;
+
+    db.fence.check_connection(&db.connection)
+}
 /// Opens an EXISTING source schema2 through a genuinely read-only SQLite
 /// connection under the native fence. No DDL, migration, Started handoff or
 /// implicit generation1 bootstrap. SQLite/fence sidecar bookkeeping may occur;
@@ -1182,18 +1526,7 @@ pub(crate) fn select_existing_recovery_generation(
     let db = OwnerFence::acquire(path)?.open_observation_connection()?;
     db.fence.check_connection(&db.connection)?;
     let tx = db.connection.unchecked_transaction()?;
-    let versions: Vec<(i64, i64)> = {
-        let mut q = tx
-            .prepare("SELECT id,schema_version FROM ferroc_source_task_meta_v1 LIMIT 2")
-            .context("source observation requires existing schema2")?;
-        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    ensure!(
-        versions == [(1, SCHEMA_VERSION)] || versions == [(1, REQUEST_SCHEMA)],
-        "source observation requires existing schema2/3;no upgrade performed"
-    );
-    verify_request_schema(&tx)?;
+    verify_source_recovery_observation_schema(&tx)?;
     let histories: Vec<(SourceRecoveryHistory, [u8; 32])> = {
         // SQL bounds the body BEFORE Row::get allocates a Rust Vec. Source is a
         // private local DB, but corrupt oversized blobs still must fail closed.
@@ -1292,10 +1625,7 @@ pub(crate) fn select_existing_recovery_generation(
         .last()
         .context("source lineage history missing")?
         .0;
-    ensure!(
-        head.phase != SourceRecoveryPhase::PeerReportedCompleted,
-        "source recovery lineage already completed"
-    );
+    head.phase.ensure_successor_allowed()?;
     ensure!(
         head.new_job_digest == request.job_digest
             && head.new_transfer_id == request.transfer_id

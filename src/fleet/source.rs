@@ -50,6 +50,14 @@ impl SourceEncoder {
             faulted: false,
         })
     }
+    pub(super) fn into_stop(
+        mut self,
+        reason: super::control::CancelReason,
+    ) -> Result<super::peer_stop::AwaitingStop> {
+        self.check_source_io()?;
+        let limit = self.next_data_offset();
+        super::peer_stop::AwaitingStop::new(self.records, limit, reason)
+    }
     pub fn job(&self) -> &JobSpec {
         self.records.grant().job()
     }

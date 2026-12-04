@@ -1,5 +1,12 @@
 # Fleet MCP task lifecycle and explicit provisioning
 
+## Explicit cooperative DATA cancellation (#80, current241 increment)
+
+Local `transfer.cooperativeCancel:true` selects the cooperative task/driver path on each endpoint; defaultfalse preserves local cancellation. Source requiresMCP and only fresh/no-retained-checkpoint rounds are currently allowed. `transfer_cancel` reports request acceptance. After actual worker drain, `transfer_get` may include CurrentRuntime-only `peerStopObservation` with Interrupted/LocalStop and cleanupRetained. It is not a completionreceipt, cleanup confirmation or originalDATAACK proof. Lost reply or target withoutoptin leaves that field absent. SourceTaskHistory schema stays unchanged and cannot rebuild this live observation afterrestart.
+
+The outer task retains the actual sourceworker for a bounded send+stop attempt (at most10s within originaltaskbudget); Runtime/session hardshutdown remains independent and drains actual owners. Cancelled batches do not advance; completion afterFINISH can still be accepted. Keep sourceTaskDb in its own private directory outside the targethost inventory domain. This path has sameprocess dualplatform and samehost three independent stockCLI/OAuthMCP evidence; twohost/recoverycheckpoint/cleanup remain open. See [the current verification report](../verification/fleet-cooperative-cancel-mcp.md). Historical sections below retain their original source/evidence scope.
+
+
 ## Explicit GUI local HTTP history action (#133)
 
 Source-only local history configuration may opt into `history.mcp:true` with explicit v2 result acceptance and the existing2–3 attempt/at-most90s plan. Only that query-only Runtime adds `transfer_reconcile(operation,requestId)` on the GUI service's existing authenticated loopback HTTP MCP. Default25 and the four preapproved DATA tools retain their own opt-ins. Attach/list/get do not open a HistorySession; start admits one in-memory batch, each attempt with a fresh Runtime and current local approval. Get reads only existing source reports; cancel requests local stop/drain and never target cleanup. Original DATA ACK stays Unknown. Normal agent refuses this GUI-host configuration before connecting. See `../verification/fleet-history-mcp-action.md` for the original operation entry. Task134 separately verifies real HTTP-triggered successor-after-EOF and local cancel/drain on e80 source; the old stock fixture regression was repaired without product changes. Exact completeLinux1163/0/28 and nativeWindows3 directed evidence are in `../verification/fleet-history-mcp-retry.md`; current Windows full135 and public twohostTLS remain separate.
@@ -233,6 +240,8 @@ SourceTaskJournal Arc/OwnerFence instead of reopening its own database. A
 missing/cancelled MCP task cannot fall through to an automatic source pump.
 This is explicit preapproved entry, not automatic recovery selection/reapproval,
 reconnect or retry. See [the actual stock MCP recovery evidence](../verification/fleet-mcp-recovery.md).
+
+Explicit `transfer.cooperativeCancel` now also supports that recovery owner and named target checkpoint cadence. The same task token/ResumeSetupLease/source journal drive the existing bounded stop pump. An authenticated peer stop records the source generation as Interrupted and leaves the target CancelRequested with full debt/checkpoint/migration history; it cannot revive a cancelled row or authorize stage disposal. Default cancellation stays local. See [the 242-input recovery cancellation evidence](../verification/fleet-resume-cooperative-cancel.md).
 
 ## One Runtime task table and cancellation
 

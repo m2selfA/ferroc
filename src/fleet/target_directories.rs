@@ -9,6 +9,10 @@ use anyhow::{Context, Result, ensure};
 use std::path::{Component, Path, PathBuf};
 
 pub(crate) fn validate_scope(root: &Path, destination: &Path) -> Result<Vec<PathBuf>> {
+    scoped_components(root, destination, false)
+}
+
+fn scoped_components(root: &Path, destination: &Path, include_leaf: bool) -> Result<Vec<PathBuf>> {
     local_path(root)?;
     local_path(destination)?;
     let relative = destination
@@ -26,8 +30,9 @@ pub(crate) fn validate_scope(root: &Path, destination: &Path) -> Result<Vec<Path
         portable_component(name.to_str().context("non-UTF8 target component")?)?;
     }
     let mut current = root.to_path_buf();
-    let mut parents = Vec::with_capacity(components.len() - 1);
-    for part in &components[..components.len() - 1] {
+    let count = components.len() - usize::from(!include_leaf);
+    let mut parents = Vec::with_capacity(count);
+    for part in &components[..count] {
         current.push(part.as_os_str());
         parents.push(current.clone());
     }
@@ -42,6 +47,16 @@ pub(crate) struct TargetParents {
     _anchors: Vec<std::fs::File>,
     pub(crate) created: usize,
 }
+#[cfg(any(windows, target_os = "linux"))]
+impl TargetParents {
+    pub(crate) fn leaf_id(&self) -> Result<String> {
+        super::fence::directory_id(
+            self._anchors
+                .last()
+                .context("target directory anchor missing")?,
+        )
+    }
+}
 
 #[cfg(windows)]
 pub(crate) fn prepare(
@@ -50,14 +65,51 @@ pub(crate) fn prepare(
     destination: &Path,
     check: impl FnMut() -> Result<()>,
 ) -> Result<TargetParents> {
-    prepare_with(policy, root, destination, check, |_| Ok(()))
+    prepare_inner(policy, root, destination, Mode::Parents, check, |_| Ok(()))
 }
 
 #[cfg(windows)]
+pub(crate) fn create_leaf(
+    policy: &crate::config::Policy,
+    root: &Path,
+    destination: &Path,
+    parent_id: &str,
+    check: impl FnMut() -> Result<()>,
+) -> Result<TargetParents> {
+    prepare_inner(
+        policy,
+        root,
+        destination,
+        Mode::CreateLeaf(parent_id),
+        check,
+        |_| Ok(()),
+    )
+}
+
+#[cfg(all(test, windows))]
 fn prepare_with(
     policy: &crate::config::Policy,
     root: &Path,
     destination: &Path,
+    check: impl FnMut() -> Result<()>,
+    before_create: impl FnMut(&Path) -> Result<()>,
+) -> Result<TargetParents> {
+    prepare_inner(
+        policy,
+        root,
+        destination,
+        Mode::Parents,
+        check,
+        before_create,
+    )
+}
+
+#[cfg(windows)]
+fn prepare_inner(
+    policy: &crate::config::Policy,
+    root: &Path,
+    destination: &Path,
+    mode: Mode<'_>,
     mut check: impl FnMut() -> Result<()>,
     mut before_create: impl FnMut(&Path) -> Result<()>,
 ) -> Result<TargetParents> {
@@ -66,7 +118,7 @@ fn prepare_with(
         source_file::{object_id, open_object},
     };
     use std::fs;
-    let parents = validate_scope(root, destination)?;
+    let parents = scoped_components(root, destination, !matches!(mode, Mode::Parents))?;
     check()?;
     let resolved_root = policy.resolve(root.to_str().context("non-UTF8 root")?)?;
     let resolved_dest = policy.resolve(destination.to_str().context("non-UTF8 destination")?)?;
@@ -100,6 +152,21 @@ fn prepare_with(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => return Err(error).context("target parent observation failed"),
         };
+        if matches!(mode, Mode::ObserveLeaf) {
+            ensure!(!was_missing, "timestamp directory or parent missing");
+        }
+        if let Mode::CreateLeaf(id) = mode {
+            if path == destination {
+                ensure!(was_missing, "planned target directory already exists");
+                ensure!(
+                    super::fence::directory_id(anchors.last().context("missing plan parent")?)?
+                        == id,
+                    "planned target parent changed"
+                );
+            } else {
+                ensure!(!was_missing, "unplanned target parent missing");
+            }
+        }
         if was_missing {
             before_create(&path)?;
             check()?;
@@ -139,4 +206,77 @@ mod tests;
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::prepare;
+pub(crate) use linux::{create_leaf, prepare};
+
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Parents,
+    CreateLeaf(&'a str),
+    ObserveLeaf,
+}
+
+#[cfg(windows)]
+fn observe_leaf(
+    policy: &crate::config::Policy,
+    root: &Path,
+    path: &Path,
+    check: impl FnMut() -> Result<()>,
+) -> Result<TargetParents> {
+    prepare_inner(policy, root, path, Mode::ObserveLeaf, check, |_| Ok(()))
+}
+#[cfg(target_os = "linux")]
+use linux::observe_leaf;
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) fn set_leaf_mtime(
+    policy: &crate::config::Policy,
+    root: &Path,
+    path: &Path,
+    expected: &str,
+    mtime: super::file_mtime::FileMtime,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let anchor = observe_leaf(policy, root, path, &mut check)?;
+    ensure!(
+        anchor.leaf_id()? == expected,
+        "created directory object changed before mtime write"
+    );
+    let original = anchor
+        ._anchors
+        .last()
+        .context("timestamp directory anchor missing")?;
+    check()?;
+    #[cfg(windows)]
+    {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+        // The private no-delete-share chain stays live throughout this attribute-only open.
+        let attr = OpenOptions::new()
+            .access_mode(0x180)
+            .share_mode(3)
+            .custom_flags(0x0220_0000)
+            .open(path)?;
+        ensure!(
+            super::source_file::object_id(&attr, true)? == expected,
+            "timestamp attribute handle is not the created directory"
+        );
+        check()?;
+        mtime.apply(&attr)?;
+        mtime.verify(&attr)?;
+    }
+    #[cfg(target_os = "linux")]
+    mtime.apply(original)?;
+    mtime.verify(original)?;
+    let verified = observe_leaf(policy, root, path, &mut check)?;
+    ensure!(
+        verified.leaf_id()? == expected,
+        "created directory object changed after mtime write"
+    );
+    mtime.verify(
+        verified
+            ._anchors
+            .last()
+            .context("timestamp readback anchor missing")?,
+    )?;
+    check()
+}

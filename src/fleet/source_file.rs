@@ -130,6 +130,18 @@ pub(super) fn object_id(file: &File, directory: bool) -> Result<String> {
     }
 }
 impl<'r> SourceFile<'r> {
+    pub(crate) fn directory_binding(
+        &self,
+        runtime: &Runtime,
+        job: &super::job::JobSpec,
+        id: &str,
+    ) -> bool {
+        std::ptr::eq(self.runtime, runtime)
+            && self.file_id == id
+            && self.encoder.job() == job
+            && self.bytes_encoded() == 0
+            && self.resume_base.is_none()
+    }
     pub(crate) fn open_resume(
         runtime: &'r Runtime,
         owner: super::resume_lease::ResumeLease,
@@ -229,6 +241,10 @@ impl<'r> SourceFile<'r> {
     }
     pub(super) fn flow_total(&self) -> u64 {
         self.encoder.job().bytes_total
+    }
+    #[cfg(feature = "fleet-quic")]
+    pub(super) fn current_grant(&self) -> &super::job::ValidatedGrant {
+        self.encoder.current_grant()
     }
     /// Binding the encoder is currently sealing under.
     pub(super) fn current_binding(&self) -> super::protocol::Binding {
@@ -394,9 +410,25 @@ impl<'r> SourceFile<'r> {
         self.encoder.check_source_io()?;
         Ok(Some(record))
     }
-    /// Releases source FD only after forced final name/parent/object/lease checks
-    /// and complete actual-prefix/encoded-suffix SHA. AwaitingCommit still waits for peer
-    /// statement; it is neither source journal completion nor current target truth.
+    /// Consume source IO into current-session stop observation. This does not
+    /// finish or verify the entire source stream, and cannot produce a receipt.
+    pub(super) fn into_stop(
+        mut self,
+        reason: super::control::CancelReason,
+    ) -> Result<super::peer_stop::AwaitingStop> {
+        let _life = self.runtime.fleet_source_guard()?;
+        let _fs = self
+            .gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("filesystem gate poisoned"))?;
+        self.encoder.check_source_io()?;
+        let pending = self.encoder.into_stop(reason)?;
+        drop(self.file.take());
+        drop(self.parent.take());
+        Ok(pending)
+    }
+    /// Releases source FD after final object/lease checks and complete stream SHA.
+    /// The returned owner still awaits the peer completion statement.
     pub fn finish(mut self) -> Result<AwaitingCommit> {
         let _life = self.runtime.fleet_source_guard()?;
         let _fs = self

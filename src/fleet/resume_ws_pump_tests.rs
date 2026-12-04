@@ -1,5 +1,7 @@
 //! One PROCESS, real TCP/WS/relay and original Files; not stock agent restart.
 use super::*;
+#[path = "resume_stop_tests.rs"]
+mod stop_tests;
 use crate::{
     fleet::{
         job::ValidatedGrant,

@@ -1,7 +1,7 @@
 //! Linux local-only parent preparation. Directory FDs bind objects but do NOT
 //! exclude rename. A failed post-mkdir observation can leave a directory under
 //! the moved original parent. No rollback, cleanup, chmod or durable-root claim.
-use super::{TargetParents, validate_scope};
+use super::{Mode, TargetParents, scoped_components};
 use crate::{
     config::Policy,
     fleet::{identity::validate_private, source_file::object_id},
@@ -113,17 +113,64 @@ pub(crate) fn prepare(
     destination: &Path,
     check: impl FnMut() -> Result<()>,
 ) -> Result<TargetParents> {
-    prepare_with(policy, root, destination, check, |_, _| Ok(()))
+    prepare_inner(policy, root, destination, Mode::Parents, check, |_, _| {
+        Ok(())
+    })
 }
 
+pub(crate) fn create_leaf(
+    policy: &Policy,
+    root: &Path,
+    destination: &Path,
+    parent_id: &str,
+    check: impl FnMut() -> Result<()>,
+) -> Result<TargetParents> {
+    prepare_inner(
+        policy,
+        root,
+        destination,
+        Mode::CreateLeaf(parent_id),
+        check,
+        |_, _| Ok(()),
+    )
+}
+
+#[cfg(test)]
 fn prepare_with(
     policy: &Policy,
     root: &Path,
     destination: &Path,
+    check: impl FnMut() -> Result<()>,
+    hook: impl FnMut(CreatePoint, &Path) -> Result<()>,
+) -> Result<TargetParents> {
+    prepare_inner(policy, root, destination, Mode::Parents, check, hook)
+}
+
+pub(super) fn observe_leaf(
+    policy: &Policy,
+    root: &Path,
+    destination: &Path,
+    check: impl FnMut() -> Result<()>,
+) -> Result<TargetParents> {
+    prepare_inner(
+        policy,
+        root,
+        destination,
+        Mode::ObserveLeaf,
+        check,
+        |_, _| Ok(()),
+    )
+}
+
+fn prepare_inner(
+    policy: &Policy,
+    root: &Path,
+    destination: &Path,
+    mode: Mode<'_>,
     mut check: impl FnMut() -> Result<()>,
     mut hook: impl FnMut(CreatePoint, &Path) -> Result<()>,
 ) -> Result<TargetParents> {
-    let parents = validate_scope(root, destination)?;
+    let parents = scoped_components(root, destination, !matches!(mode, Mode::Parents))?;
     check()?;
     ensure!(
         policy.resolve(root.to_str().context("non-UTF8 root")?)? == root,
@@ -154,8 +201,25 @@ fn prepare_with(
         let name = component(&path)?;
         let parent = &anchors.last().context("target root absent")?.file;
         let directory = match open_at(parent, &name) {
-            Ok(file) => file,
+            Ok(file) => {
+                ensure!(
+                    !matches!(mode, Mode::CreateLeaf(_)) || path != destination,
+                    "planned target directory already exists"
+                );
+                file
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ensure!(
+                    !matches!(mode, Mode::ObserveLeaf),
+                    "timestamp directory or parent missing"
+                );
+                if let Mode::CreateLeaf(id) = mode {
+                    ensure!(path == destination, "unplanned target parent missing");
+                    ensure!(
+                        super::super::fence::directory_id(parent)? == id,
+                        "planned target parent changed"
+                    );
+                }
                 hook(CreatePoint::Before, &path)?;
                 recheck(policy, root, destination, &anchors, &mut check)?;
                 // SAFETY: the checked parent FD and one bounded component;
