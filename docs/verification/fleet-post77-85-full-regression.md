@@ -66,6 +66,76 @@ Independent closeout at `active-verify-linux-v3-audit-v1/` does not import the s
 
 The first launch stopped before tests because the output directory already existed. The second stopped before the verifier because its meta log directory was absent. Both original launcher failures remain preserved. No original verifier receipt or failure record was rewritten, and no matrix was rerun for this closeout.
 
+## Release package feature gap closed locally
+
+`.github/workflows/ci.yml` tested `--all-features` but built the release packages with `gui,fleet-core` (Windows) and `fleet-core` (Linux). A package produced by that workflow would have shipped a CLI without the `fleet-quic` direct carrier while the tested tree had it. The candidate that had been sitting unapplied at `artifacts/3dv0-main-development/release-quic-features85-v1/` is now applied: the Windows `--bins` build and its `BUILD-INFO` `features` field, the Linux zigbuild invocation, the Linux job step name, and the Linux `BUILD-INFO` `features` field all name `fleet-quic`.
+
+Applied-tree checks (`feature-check-v1/`):
+
+| check | result |
+|---|---|
+| `cargo xwin check --release --target x86_64-pc-windows-msvc --features gui,fleet-core,fleet-quic --bins` | exit 0 |
+| `cargo check --release --features fleet-core,fleet-quic` | exit 0 |
+| `cargo zigbuild --release --features fleet-core,fleet-quic --target x86_64-unknown-linux-gnu.2.17 --bin ferroc` | exit 0 (only a linker `deprecated linker optimization setting` warning) |
+| workflow YAML parses; fleet build steps carry `fleet-quic` | 5 added lines, no other workflow change |
+| `scripts/tests` verifier self-tests | 35 passed |
+| packaged-feature ELF `--help` | exit 0, six fleet commands present |
+
+Static ABI on that zigbuild artefact: maximum required symbol version `GLIBC_2.17`, needed libraries limited to `libc`, `libm`, `libpthread`, `libdl`, `ld-linux-x86-64`, no `DT_RELR`. ELF SHA256 `f29f9c0a10b656f1814bb29051c7e75e68a3cf423973034b19bba80b4faf3710`.
+
+**Local runtime follow-up (`runtime85-v1`): passed on the same ELF.** The previous Docker socket failure and default Podman storage failure remain historical. A private rootless Podman store ran a byte-identical copy of `scripts/verify-linux-compat.py` through a Docker-command adapter, without changing the system store or starting a service. The pinned CI image digest `62eeff30…c02622a` was read back from the engine; the ELF was mounted read-only with networking disabled. The canonical verifier exited 0 after real MCP initialize, list (25 unique tools), write and exact readback. An independent second round recorded the same in-container ELF SHA-256, `getconf` reporting `glibc 2.17`, and the actual loader initializing `/lib64/libc.so.6` (resolved `/usr/lib64/libc-2.17.so`); its separate multiline write/read also passed. Five altered audit inputs were rejected. No test containers remain. Ledger SHA-256 `8d3be87d22f013f8b8a3db849a988457499439443984837e090408b486fde086`; archive `519354a38cb179d9e7851366c60d7c324a46f3362591d4b2ed925ebdac157e92`, under `artifacts/3dv0-main-development/release-quic-features85-v1/runtime85-v1/`. This is local glibc userspace and stdio evidence, not QUIC DATA inside the container, old-kernel qualification, Windows packaging, or formal tag CI.
+
+**Windows package preflight (`win-package85-v1`): passed; native execution did not start.** A 645-member archive binds the actual dirty development tree, not a release commit. All 341 members of the earlier Linux verifier input set match it byte for byte. An independent workflow audit verified the extracted Windows steps and checked package features, BUILD-INFO, default features, and tag-only triggering; all six modified-input controls were rejected. Cap00 confirmed `rustc 1.98.0` with host `x86_64-pc-windows-msvc`; `run-native-package.ps1` passed a PowerShell parse check only. Managed scratch creation refused because an unresolved operation blocks mutation. No native build, ZIP creation, or unpacked-binary checks were run. Evidence: `artifacts/3dv0-main-development/win-package85-v1/acceptance.json` (`618e9b0f…ad9618a`); the corrected 22-file evidence index passed readback. The first archive preflight, audit v1, and checksum-index v1 failures are retained separately.
+
+The next scratch request was refused again. Supported `temp inspect` confirms item `temp-638e4b8a-4f12-4511-affa-0c018e33e969` is still `recycling`; no registry state was changed. This narrows the environment diagnosis but does not prove a recovery method. See `peer-initiator84-v1/observations.json` in the same evidence parent. The previous Windows freeze is unchanged and does not contain the isolated retirement-v2 candidate.
+
+### Native Windows packaging from the 645-file freeze (2026-12-05)
+
+Because the managed temp area stayed in `recycling`, packaging ran in the ordinary evidence directory `E:/ferroc-evidence/win-package85-native-v1`; the registry was not touched or reset. Source: `win-package85-v1/source.tar`, with 645 of 645 manifest hashes re-verified on cap00. Build command `cargo +1.98.0 build --locked --offline --release --features gui,fleet-core,fleet-quic --bins` exited 0 in 6m04s.
+
+| artifact | bytes | SHA-256 |
+| --- | --- | --- |
+| `ferroc.exe` | 22,135,296 | `773bb0b2...3813` |
+| `ferroc-gui.exe` | 18,728,448 | `c14ca2f1...d49b` |
+| `ferroc-windows-x86_64.zip` | 16,773,507 | `a8e2c5b3...a6` |
+
+Both PEs report seven icon payloads and seven group mappings. `ferroc --help` exposes `fleet`, `fleet-dir`, `fleet-inventory` and `fleet-release`; `ferroc tools` does not auto-attach `send_file`; the GUI starts with `--help`. The package has ten files, including BUILD-INFO recording Rust 1.98.0 and base commit `438ac792...`. Both PEs are NotSigned.
+
+Boundary: this is local native packaging evidence from a frozen working tree, not a commit. It is not tag CI, not signing, not publication and not deployment; the BUILD-INFO tag is a local label. Acceptance `win-package85-native-v1/acceptance.json` `61f249c3...721e`; eight files sealed.
+
+### Dual-package build from the same freeze (2026-12-05)
+
+Linux was built from the same 645-file freeze with `cargo zigbuild --locked --offline --release --features fleet-core,fleet-quic --target x86_64-unknown-linux-gnu.2.17 --bin ferroc` (exit 0, 1m24s). The ELF is `f29f9c0a...faf3710`, identical to the earlier runtime-verified artifact, with GLIBC requirements no newer than 2.17 and no `DT_RELR`. A fresh rootless-Podman manylinux2014 run passed ELF ABI checks and stdio initialize/list25/write/read at `glibc 2.17`.
+
+| package | bytes | SHA-256 |
+| --- | --- | --- |
+| `ferroc-windows-x86_64.zip` | 16,773,507 | `a8e2c5b3...e3a6` |
+| `ferroc-linux-x86_64-glibc2.17.tar.gz` | 8,410,905 | `b7ed8233...8a76` |
+
+The Linux BUILD-INFO records the local stable Rust 1.100.0, because the CI pin 1.98.0 is not installed on 3dv0; the byte-identical ELF is the one previously runtime-verified, but a formal tag CI rebuild may differ. Both packages remain unsigned; no tag, push, release or deployment happened. Acceptance `release-current85-dual-v1/acceptance-dual-v1.json` `fb8a538b...dfdf`; 19 files sealed.
+
+Package smoke (2026-12-05): the extracted Windows ZIP and Linux tar both report `ferroc 0.1.0`, expose `fleet`, `fleet-dir`, `fleet-inventory` and `fleet-release`, register 25 stdio tools and do **not** auto-attach `send_file`. The Windows GUI starts with `--help`. This is package-level smoke, not GUI mouse/tray acceptance. Evidence `release-current85-dual-v1/smoke/smoke-v1.json` `8b10da77...0c98`.
+
+Reproducibility check (2026-12-05): a clean `cargo clean` rebuild with the same Rust 1.98.0 and flags produced the same file sizes but different raw hashes. The two PEs differ by 28 bytes each: the PE `TimeDateStamp`, three debug-directory timestamps and the CodeView RSDS GUID. After normalizing those metadata fields both binaries hash equal (`bc132f35...` and `1a8f9c3c...`). Verdict `SAME_HOST_NORMALIZED_REPRODUCIBLE`: code is reproducible on this host and path, raw PEs are not byte-identical. Evidence `win-package85-native-v1/reproducibility.json`.
+
+Signing mechanism test (2026-12-05): a self-signed `CodeSigningCert` signed copies of both packaged PEs with `Set-AuthenticodeSignature` (SHA256). Both files carry the signer thumbprint; `UnknownError` is the expected untrusted-root result because the root was never added to a trust store. A one-byte tampered copy returned `HashMismatch`, and the unsigned package originals return `NotSigned`. The test certificate was removed. No RFC3161 timestamp was applied. The tag workflow still contains no signing step; production signing needs a CA-issued certificate, secret handling and timestamp authorization. Acceptance `signing-test-v1/acceptance.json` `67578afa...dc88`; three files sealed.
+
+Production-shaped signing script candidate (2026-12-05): an isolated `sign-windows.ps1` takes a PFX path and a password environment variable, checks the code-signing EKU, signs each file with SHA256, verifies the signer thumbprint and supports an optional timestamp server. Tested with a self-signed certificate on copied package PEs: both invocations exited 0 with `UnknownError` (untrusted root), a one-byte tamper returned `HashMismatch`, and a missing password variable exited 1. Two earlier rounds are retained: the EKU OID was read from an empty `Value` field, and `pwsh -File` bound a comma list as one path, so the test signs one file per call. The test certificate and PFX were deleted. The script is not applied to the tag workflow; production still needs a CA-issued certificate, secret handling and timestamp authorization. Acceptance `signing-candidate-v1/acceptance.json` `079b91d8...108d`; 13 files sealed.
+
+Workflow signing candidate (2026-12-05): an isolated copy of the 645-file freeze adds `scripts/sign-windows.ps1` and changes only `.github/workflows/ci.yml`. The Windows packaging step now takes `WINDOWS_SIGNING_PFX_BASE64`, `WINDOWS_SIGNING_PFX_PASSWORD` and `WINDOWS_SIGNING_REQUIRED`, signs both PEs when the PFX is present, deletes the temporary PFX in a `finally` block, fails when `WINDOWS_SIGNING_REQUIRED=1` and no PFX exists, and records `signing` in BUILD-INFO. Simulated on cap00 with a self-signed certificate: signed state with equal thumbprints on both PEs, `HashMismatch` on tamper, exit 1 when required-but-absent, exit 0 `NotSigned` when optional-and-absent. One rejected round is kept: a `.ps1` invocation leaves `LASTEXITCODE=1` on success, so the step no longer checks it. The candidate is not applied and no commit exists; formal tag CI, CA-issued secrets and publication remain NOT_RUN. Acceptance `signing-workflow-v1/acceptance.json` `0f0d596f...2224`; 13 files sealed.
+
+Still open for #85: formal tag CI, artifact signing, and publication. Local native Windows packaging is now verified separately; nothing in this round was pushed, tagged, signed or deployed.
+
+### v17 reverse-fallback control and current local verifier (2026-12-05)
+
+The isolated v17 diagnostic candidate changed only the bounded phase trace behavior in `src/fleet/relay_io.rs`; the other 645 source paths stayed byte-identical. Linux and Windows release builds exited 0. The current Linux shared verifier completed with `PASS`: 17 all-feature targets **1451 passed / 0 failed / 89 ignored**, default tests 1/0/0, with fmt, strict Clippy, cargo check, and 35 verifier self-tests passing. The verifier manifest before/after SHA was `ab3717b9cc5f1052b265456a4a6f78a77bf9a22db97145bdb2098d10867bd11c`.
+
+A fresh Windows-target-dialer/Linux-source-listener reverse-fallback round completed 8 MiB with both native exits 0. Independent readback found schema 9 `completed`, matching source/target completion events, receipt `35a36317-2151-4580-b21d-6558ee5996cc`, and source/target/receipt SHA-256 `bdf23837181f5808331800c1ae2b4f7d7a839536b10d58491471c50dde23833a`. The v16 target-settled/source-deadline failures, fixture failures and trace-on/off asymmetry remain separate rejected records in `fallback85-phase-v16`; v17 does not rewrite them.
+
+This closes the v17 reverse-fallback control and the current local Linux gate. It does not close formal tag CI, artifact signing, publication, deployment, or deterministic throughput qualification.
+
+Still open for #85: formal tag CI, artifact signing, and publication. Nothing in this round was pushed, tagged, signed or deployed.
+
 ## Boundaries
 
 The historical post77-85 matrix verifies its own 306 Rust/Cargo-source input set; the later scrypt candidate and active Linux v3 record bind 341 broader verification inputs. These counts describe different input inventories, not interchangeable source identities. The corrected Windows short-root debug round passed its unchanged 2,700-second target budget; the original timeout and long-TEMP rejection remain separate failed records. These local results do **not** constitute a git commit, tag push, artifact signature, formal GitHub Actions tag CI run, #84 Windows inbound UDP attribution, or #90 operator decision.

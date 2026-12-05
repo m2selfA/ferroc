@@ -107,6 +107,38 @@ fn stock_direct_sessions_use_observed_ports_and_settle_without_relay_data() {
         .block_on(run_controls(true, true, false));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "OpenSSL for stock peer-initiator fixture certificates"]
+fn stock_peer_initiator_sessions_use_target_dialer() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "relay::setup_control::tests::stock_candidate_relay_tests::stock_peer_initiator_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(TEST_KEY, "41".repeat(32))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("STOCK-PREFERRED direct bytes=131073"),
+        "{stdout}\n{stderr}"
+    );
+    print!("{stdout}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "subprocess environment isolation for stock peer-initiator fixture"]
+async fn stock_peer_initiator_child() {
+    assert!(std::env::var_os(TEST_KEY).is_some());
+    run_controls_with_initiator(true, true, true, true).await;
+}
+
 async fn stun_fixture(
     silent: bool,
     mapped_target: Option<SocketAddr>,
@@ -226,6 +258,15 @@ fn completion_events(log: &str) -> Vec<Value> {
 }
 
 async fn run_controls(live: bool, direct: bool, preferred: bool) {
+    run_controls_with_initiator(live, direct, preferred, false).await;
+}
+
+async fn run_controls_with_initiator(
+    live: bool,
+    direct: bool,
+    preferred: bool,
+    peer_initiator: bool,
+) {
     let root = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -311,7 +352,9 @@ async fn run_controls(live: bool, direct: bool, preferred: bool) {
         unreachable!();
     }
     std::fs::write(&source, &payload).unwrap();
-    let cases: &[(bool, bool)] = if preferred {
+    let cases: &[(bool, bool)] = if peer_initiator {
+        &[(false, false)]
+    } else if preferred {
         &[(true, false), (false, false), (false, true)]
     } else if direct {
         &[(true, false), (false, false)]
@@ -424,7 +467,13 @@ async fn run_controls(live: bool, direct: bool, preferred: bool) {
             value["candidateExchange"][if live { "localBind" } else { "observedLocal" }] =
                 json!(observed_local);
             if direct {
-                let (mine, theirs) = if device == A {
+                let (mine, theirs) = if peer_initiator {
+                    if device == A {
+                        ("server", "client")
+                    } else {
+                        ("client", "server")
+                    }
+                } else if device == A {
                     ("client", "server")
                 } else {
                     ("server", "client")
@@ -440,6 +489,10 @@ async fn run_controls(live: bool, direct: bool, preferred: bool) {
                     value["candidateExchange"]["allowRelayFallback"] = json!(true);
                 }
                 value["candidateExchange"]["directQuic"] = json!({"localCertDer":tls.join(format!("{mine}.der")),"localKeyPkcs8Der":tls.join(format!("{mine}.private.der")),"peerCaDer":tls.join("root.der"),"peerLeafSha256":pin,"serverName":"localhost"});
+                if peer_initiator {
+                    value["candidateExchange"]["directQuic"]["carrierInitiator"] =
+                        json!("peerRole");
+                }
                 value["transfer"] = if device == A {
                     json!({"windowChunks":4})
                 } else {
@@ -836,7 +889,10 @@ async fn run_controls(live: bool, direct: bool, preferred: bool) {
     }
     server.abort();
     let _ = server.await;
-    if preferred {
+    if peer_initiator {
+        assert_eq!(requests, 2);
+        println!("STOCK-PREFERRED peer-initiator STUN requests={requests}");
+    } else if preferred {
         assert_eq!(requests, 6);
         println!("STOCK-PREFERRED distinct STUN requests={requests}");
     } else if direct {

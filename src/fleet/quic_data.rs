@@ -26,6 +26,8 @@ const SOURCE: &[u8] = b"ferroc direct source grant";
 const TARGET: &[u8] = b"ferroc direct target grant";
 const CONFIRMED: &[u8] = b"ferroc direct source confirm";
 const READY: &[u8] = b"ferroc direct target confirm";
+const DIALER: &[u8] = b"ferroc direct carrier dialer";
+const LISTENER: &[u8] = b"ferroc direct carrier listener";
 
 pub(in crate::fleet) struct DirectParts {
     pub endpoint: quinn::Endpoint,
@@ -130,10 +132,14 @@ impl DirectListener {
         self.listener.local_addr()
     }
     pub async fn accept(self) -> Result<FleetLink> {
-        Ok(FleetLink::direct(self.accept_pending().await?))
+        self.accept_as(Direction::TargetToSource).await
     }
 
-    async fn accept_pending(self) -> Result<AuthenticatedDirect> {
+    pub(crate) async fn accept_as(self, role: Direction) -> Result<FleetLink> {
+        Ok(FleetLink::direct(self.accept_pending_as(role).await?))
+    }
+
+    pub(super) async fn accept_pending_as(self, role: Direction) -> Result<AuthenticatedDirect> {
         let ProbeListener {
             endpoint,
             until,
@@ -161,6 +167,9 @@ impl DirectListener {
             expect_marker(&mut rx, &connection, SOURCE, &digest).await?;
             tx.write_all(&exporter(&connection, TARGET, &digest)?)
                 .await?;
+            expect_marker(&mut rx, &connection, DIALER, &digest).await?;
+            tx.write_all(&exporter(&connection, LISTENER, &digest)?)
+                .await?;
             expect_marker(&mut rx, &connection, CONFIRMED, &digest).await?;
             tx.write_all(&exporter(&connection, READY, &digest)?)
                 .await?;
@@ -170,7 +179,7 @@ impl DirectListener {
                 tx,
                 rx,
                 grant: self.grant,
-                role: Direction::TargetToSource,
+                role,
                 until: self.deadline,
             }))
         })
@@ -197,13 +206,33 @@ pub async fn dial_direct(
     trust: ProbeTrust,
     grant: &ValidatedGrant,
 ) -> Result<FleetLink> {
-    dial_on(
+    dial_direct_as(
+        plan,
+        addresses,
+        server_name,
+        trust,
+        grant,
+        Direction::SourceToTarget,
+    )
+    .await
+}
+
+pub(crate) async fn dial_direct_as(
+    plan: &RoutePlan,
+    addresses: DirectAddresses,
+    server_name: &str,
+    trust: ProbeTrust,
+    grant: &ValidatedGrant,
+    role: Direction,
+) -> Result<FleetLink> {
+    dial_on_as(
         plan,
         addresses,
         server_name,
         trust,
         grant,
         EndpointSocket::Bind(addresses.local()),
+        role,
     )
     .await
 }
@@ -218,37 +247,61 @@ pub async fn dial_direct_observed(
     grant: &ValidatedGrant,
     observed: ObservedDirectSocket,
 ) -> Result<FleetLink> {
+    dial_direct_observed_as(
+        plan,
+        addresses,
+        server_name,
+        trust,
+        grant,
+        observed,
+        Direction::SourceToTarget,
+    )
+    .await
+}
+
+pub(crate) async fn dial_direct_observed_as(
+    plan: &RoutePlan,
+    addresses: DirectAddresses,
+    server_name: &str,
+    trust: ProbeTrust,
+    grant: &ValidatedGrant,
+    observed: ObservedDirectSocket,
+    role: Direction,
+) -> Result<FleetLink> {
     let socket = observed.into_quic_socket(plan, addresses)?;
-    dial_on(
+    dial_on_as(
         plan,
         addresses,
         server_name,
         trust,
         grant,
         EndpointSocket::Observed(socket),
+        role,
     )
     .await
 }
 
-async fn dial_on(
+async fn dial_on_as(
     plan: &RoutePlan,
     addresses: DirectAddresses,
     server_name: &str,
     trust: ProbeTrust,
     grant: &ValidatedGrant,
     socket: EndpointSocket,
+    role: Direction,
 ) -> Result<FleetLink> {
-    let pending = dial_pending(plan, addresses, server_name, trust, grant, socket).await?;
+    let pending = dial_pending_as(plan, addresses, server_name, trust, grant, socket, role).await?;
     Ok(FleetLink::direct(pending))
 }
 
-async fn dial_pending(
+async fn dial_pending_as(
     plan: &RoutePlan,
     addresses: DirectAddresses,
     server_name: &str,
     trust: ProbeTrust,
     grant: &ValidatedGrant,
     socket: EndpointSocket,
+    role: Direction,
 ) -> Result<AuthenticatedDirect> {
     check_grant(grant)?;
     let until = plan.require_direct_addresses(addresses)?;
@@ -270,6 +323,9 @@ async fn dial_pending(
         tx.write_all(&exporter(&connection, SOURCE, &digest)?)
             .await?;
         expect_marker(&mut rx, &connection, TARGET, &digest).await?;
+        tx.write_all(&exporter(&connection, DIALER, &digest)?)
+            .await?;
+        expect_marker(&mut rx, &connection, LISTENER, &digest).await?;
         tx.write_all(&exporter(&connection, CONFIRMED, &digest)?)
             .await?;
         expect_marker(&mut rx, &connection, READY, &digest).await?;
@@ -279,7 +335,7 @@ async fn dial_pending(
             tx,
             rx,
             grant: grant.clone(),
-            role: Direction::SourceToTarget,
+            role,
             until: plan.deadline(),
         }))
     })

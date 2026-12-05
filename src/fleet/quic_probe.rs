@@ -400,6 +400,10 @@ async fn connect_pinned(
 
 #[path = "quic_data.rs"]
 mod data;
+// Used by the ignored two-host carrier-direction fixture.
+#[allow(unused_imports)]
+pub(crate) use data::dial_direct_as;
+pub(crate) use data::dial_direct_observed_as;
 pub(super) use data::{AuthenticatedDirect, QuicFrameReader};
 pub use data::{DirectListener, dial_direct, dial_direct_observed, direct_owner};
 

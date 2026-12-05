@@ -55,10 +55,16 @@ pub(crate) fn fixture(root: &Path) {
     for (name, extension) in [
         (
             "server",
-            "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n",
+            "extendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:localhost\n",
         ),
-        ("client", "extendedKeyUsage=clientAuth\n"),
-        ("other", "extendedKeyUsage=clientAuth\n"),
+        (
+            "client",
+            "extendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:localhost\n",
+        ),
+        (
+            "other",
+            "extendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:localhost\n",
+        ),
     ] {
         let key = format!("{name}.key");
         let der = format!("{name}.der");
@@ -118,6 +124,8 @@ pub(crate) fn fixture(root: &Path) {
 pub(crate) fn stock_private_material(root: &Path) {
     use std::io::Write;
     fixture(root);
+    // Both roles may become the carrier dialer or listener; direct QUIC needs
+    // each stock certificate to remain valid for either TLS authentication role.
     for role in ["client", "server"] {
         let key = std::fs::read(root.join(format!("{role}.pk8"))).unwrap();
         crate::fleet::identity::new_private(&root.join(format!("{role}.private.der")))

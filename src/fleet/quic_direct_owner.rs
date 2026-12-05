@@ -3,7 +3,7 @@
 use super::{
     AuthenticatedDirect, DirectAddresses, DirectAdmissionFailure, DirectListener, Direction,
     EndpointSocket, Instant, LeaseProfile, ObservedDirectSocket, ProbeTrust, RoutePlan,
-    ValidatedGrant, dial_pending,
+    ValidatedGrant,
 };
 use crate::fleet::{
     job::RoutePolicy,
@@ -108,10 +108,31 @@ pub async fn probe_source(
     grant: &ValidatedGrant,
     socket: ObservedDirectSocket,
 ) -> Result<Attempt> {
+    probe_source_as(
+        plan,
+        addresses,
+        server_name,
+        trust,
+        grant,
+        socket,
+        Direction::SourceToTarget,
+    )
+    .await
+}
+
+pub async fn probe_source_as(
+    plan: RoutePlan,
+    addresses: DirectAddresses,
+    server_name: &str,
+    trust: ProbeTrust,
+    grant: &ValidatedGrant,
+    socket: ObservedDirectSocket,
+    role: Direction,
+) -> Result<Attempt> {
     check(&plan, grant)?;
     let endpoint = EndpointSocket::Observed(socket.into_quic_socket(&plan, addresses)?).client()?;
     let socket = EndpointSocket::PreparedClient(endpoint.clone());
-    match dial_pending(&plan, addresses, server_name, trust, grant, socket).await {
+    match super::dial_pending_as(&plan, addresses, server_name, trust, grant, socket, role).await {
         Ok(connection) => Ok(Attempt::Pending(Box::new(PendingDirect {
             plan,
             connection: Some(connection),
@@ -148,10 +169,29 @@ pub async fn probe_target(
     grant: &ValidatedGrant,
     socket: ObservedDirectSocket,
 ) -> Result<Attempt> {
+    probe_target_as(
+        plan,
+        addresses,
+        trust,
+        grant,
+        socket,
+        Direction::TargetToSource,
+    )
+    .await
+}
+
+pub async fn probe_target_as(
+    plan: RoutePlan,
+    addresses: DirectAddresses,
+    trust: ProbeTrust,
+    grant: &ValidatedGrant,
+    socket: ObservedDirectSocket,
+    role: Direction,
+) -> Result<Attempt> {
     check(&plan, grant)?;
     let listener = DirectListener::bind_observed(&plan, addresses, trust, grant, socket)?;
     let endpoint = listener.listener.endpoint.clone();
-    match listener.accept_pending().await {
+    match listener.accept_pending_as(role).await {
         Ok(connection) => Ok(Attempt::Pending(Box::new(PendingDirect {
             plan,
             connection: Some(connection),

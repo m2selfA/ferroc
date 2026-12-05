@@ -5,10 +5,11 @@ use super::{
     protocol::Direction,
     quic_probe::{
         ProbeTrust,
-        direct_owner::{Attempt, Retirement, probe_source, probe_target},
+        direct_owner::{Attempt, Retirement, probe_source_as, probe_target_as},
     },
     relay_io::FleetLink,
     route_strategy::{DirectAddresses, RoutePlan},
+    setup_config::CarrierInitiator,
     setup_lease::SetupLease,
     stun::ObservedDirectSocket,
 };
@@ -134,7 +135,16 @@ impl RetirementExchange {
         server_name: &str,
         trust: ProbeTrust,
     ) -> Result<Self> {
-        match Self::probe_preferred(candidates, plan, addresses, socket, server_name, trust).await?
+        match Self::probe_preferred(
+            candidates,
+            plan,
+            addresses,
+            socket,
+            server_name,
+            trust,
+            CarrierInitiator::FileRole,
+        )
+        .await?
         {
             PreferredAttempt::Retired(retired) => Ok(*retired),
             PreferredAttempt::Direct(_) => anyhow::bail!("direct attempt did not retire"),
@@ -148,6 +158,7 @@ impl RetirementExchange {
         socket: ObservedDirectSocket,
         server_name: &str,
         trust: ProbeTrust,
+        carrier_initiator: CarrierInitiator,
     ) -> Result<PreferredAttempt> {
         let (lease, round, window) =
             candidates.finish_retirement_setup(&plan, addresses, &socket)?;
@@ -159,13 +170,25 @@ impl RetirementExchange {
         };
         let role = lease.role();
         let until = plan.deadline();
-        let attempt = match role {
-            Direction::SourceToTarget => {
-                probe_source(plan, addresses, server_name, trust, lease.grant(), socket).await?
-            }
-            Direction::TargetToSource => {
-                probe_target(plan, addresses, trust, lease.grant(), socket).await?
-            }
+        let dialer = match (role, carrier_initiator) {
+            (Direction::SourceToTarget, CarrierInitiator::FileRole)
+            | (Direction::TargetToSource, CarrierInitiator::PeerRole) => true,
+            (Direction::SourceToTarget, CarrierInitiator::PeerRole)
+            | (Direction::TargetToSource, CarrierInitiator::FileRole) => false,
+        };
+        let attempt = if dialer {
+            probe_source_as(
+                plan,
+                addresses,
+                server_name,
+                trust,
+                lease.grant(),
+                socket,
+                role,
+            )
+            .await?
+        } else {
+            probe_target_as(plan, addresses, trust, lease.grant(), socket, role).await?
         };
         let record = match attempt {
             Attempt::Retired(record) => record,
@@ -188,14 +211,9 @@ impl RetirementExchange {
             record.deadline() == until
                 && record.grant_digest() == binding.grant
                 && matches!(
-                    (role, record.reason()),
-                    (
-                        Direction::SourceToTarget,
-                        Retirement::SourceConnectivityFailure
-                    ) | (
-                        Direction::TargetToSource,
-                        Retirement::TargetNoIncomingAtCutoff
-                    )
+                    (dialer, record.reason()),
+                    (true, Retirement::SourceConnectivityFailure)
+                        | (false, Retirement::TargetNoIncomingAtCutoff)
                 ),
             "retirement record does not match this setup"
         );

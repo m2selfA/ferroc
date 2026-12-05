@@ -1092,6 +1092,30 @@ fn candidate_exchange_is_explicit_and_restricted_at_config_load() {
     });
 }
 
+#[cfg(feature = "fleet-quic")]
+#[test]
+fn direct_quic_carrier_initiator_defaults_to_file_role_and_accepts_peer_role() {
+    let base = json!({
+        "localCertDer": "/tmp/local.der",
+        "localKeyPkcs8Der": "/tmp/local.key",
+        "peerCaDer": "/tmp/peer-ca.der",
+        "peerLeafSha256": "00".repeat(32),
+        "serverName": "localhost"
+    });
+    let default_file: DirectQuicFile = serde_json::from_value(base.clone()).unwrap();
+    assert!(matches!(
+        default_file.carrier_initiator,
+        CarrierInitiatorFile::FileRole
+    ));
+    let mut peer = base;
+    peer["carrierInitiator"] = json!("peerRole");
+    let peer_file: DirectQuicFile = serde_json::from_value(peer).unwrap();
+    assert!(matches!(
+        peer_file.carrier_initiator,
+        CarrierInitiatorFile::PeerRole
+    ));
+}
+
 #[test]
 fn data_route_configuration_is_explicit_and_requires_local_lease_authority() {
     let f = fixture();

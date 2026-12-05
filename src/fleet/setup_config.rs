@@ -71,12 +71,32 @@ struct DirectQuicFile {
     peer_ca_der: PathBuf,
     peer_leaf_sha256: String,
     server_name: String,
+    #[serde(default)]
+    carrier_initiator: CarrierInitiatorFile,
+}
+
+#[cfg(feature = "fleet-quic")]
+#[derive(Clone, Copy, Default, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum CarrierInitiatorFile {
+    #[default]
+    FileRole,
+    PeerRole,
 }
 
 #[cfg(feature = "fleet-quic")]
 pub(crate) struct DirectQuicConfig {
     trust: super::quic_probe::ProbeTrust,
     pub(crate) server_name: String,
+    pub(crate) carrier_initiator: CarrierInitiator,
+}
+
+#[cfg(feature = "fleet-quic")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CarrierInitiator {
+    #[default]
+    FileRole,
+    PeerRole,
 }
 
 #[cfg(feature = "fleet-quic")]
@@ -129,6 +149,10 @@ impl DirectQuicConfig {
                 peer_leaf_sha256,
             },
             server_name: file.server_name,
+            carrier_initiator: match file.carrier_initiator {
+                CarrierInitiatorFile::FileRole => CarrierInitiator::FileRole,
+                CarrierInitiatorFile::PeerRole => CarrierInitiator::PeerRole,
+            },
         })
     }
 
@@ -156,6 +180,9 @@ pub(crate) struct CandidateExchangeConfig {
     pub(crate) local: CandidateLocalObservation,
     pub(crate) direct: Option<DirectQuicConfig>,
     pub(crate) allow_relay_fallback: bool,
+    // Consumed by the feature-gated stock candidate session; no default path uses it.
+    #[allow(dead_code)]
+    pub(crate) carrier_initiator: CarrierInitiator,
 }
 /// Explicit history selection for one provisioned round and one local history
 /// object. A bounded retry plan is a separate local opt-in.
@@ -783,6 +810,14 @@ impl SetupProvision {
                     && c.expires_at_ms <= round.job.deadline_ms,
                 "candidate window is outside the configured grant"
             );
+            let carrier_initiator = c
+                .direct_quic
+                .as_ref()
+                .map(|d| match d.carrier_initiator {
+                    CarrierInitiatorFile::FileRole => CarrierInitiator::FileRole,
+                    CarrierInitiatorFile::PeerRole => CarrierInitiator::PeerRole,
+                })
+                .unwrap_or_default();
             let claim =
                 DirectClaim::new(c.server, c.observed_peer, c.issued_at_ms, c.expires_at_ms)?;
             claim.live_window()?;
@@ -810,6 +845,7 @@ impl SetupProvision {
                 local,
                 direct: c.direct_quic.map(DirectQuicConfig::load).transpose()?,
                 allow_relay_fallback: c.allow_relay_fallback,
+                carrier_initiator,
             })
         } else {
             None

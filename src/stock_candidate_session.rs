@@ -3,11 +3,11 @@ use crate::{
     fleet::{
         candidate_exchange::{CANDIDATE_PAYLOAD_BYTES, CandidateExchange, validate_payload},
         protocol::Direction,
-        quic_probe::{DirectListener, ProbeTrust, dial_direct_observed},
+        quic_probe::{DirectListener, ProbeTrust},
         relay_io::FleetLink,
         retirement_vote::{PreferredAttempt, RetirementExchange},
         route_strategy::{DirectAddresses, RoutePlan, RoutePreference},
-        setup_config::{CandidateExchangeConfig, CandidateLocalObservation},
+        setup_config::{CandidateExchangeConfig, CandidateLocalObservation, CarrierInitiator},
         setup_lease::SetupLease,
         stun::ObservedDirectSocket,
     },
@@ -56,6 +56,7 @@ pub(super) struct PreferredCandidate {
     addresses: DirectAddresses,
     server_name: String,
     trust: ProbeTrust,
+    carrier_initiator: CarrierInitiator,
 }
 
 impl PreferredCandidate {
@@ -71,6 +72,7 @@ impl PreferredCandidate {
             self.socket,
             &self.server_name,
             self.trust,
+            self.carrier_initiator,
         )
         .await
     }
@@ -83,6 +85,7 @@ pub(super) struct DirectCandidate {
     addresses: DirectAddresses,
     server_name: String,
     trust: ProbeTrust,
+    carrier_initiator: CarrierInitiator,
 }
 
 impl DirectCandidate {
@@ -98,18 +101,31 @@ impl DirectCandidate {
             addresses,
             server_name,
             trust,
+            carrier_initiator,
         } = self;
         owner.check_active()?;
         let grant = owner.grant();
-        let link = match owner.role() {
-            Direction::SourceToTarget => {
-                dial_direct_observed(&plan, addresses, &server_name, trust, grant, socket).await?
-            }
-            Direction::TargetToSource => {
-                DirectListener::bind_observed(&plan, addresses, trust, grant, socket)?
-                    .accept()
-                    .await?
-            }
+        let dialer = match (owner.role(), carrier_initiator) {
+            (Direction::SourceToTarget, CarrierInitiator::FileRole)
+            | (Direction::TargetToSource, CarrierInitiator::PeerRole) => true,
+            (Direction::SourceToTarget, CarrierInitiator::PeerRole)
+            | (Direction::TargetToSource, CarrierInitiator::FileRole) => false,
+        };
+        let link = if dialer {
+            crate::fleet::quic_probe::dial_direct_observed_as(
+                &plan,
+                addresses,
+                &server_name,
+                trust,
+                grant,
+                socket,
+                owner.role(),
+            )
+            .await?
+        } else {
+            DirectListener::bind_observed(&plan, addresses, trust, grant, socket)?
+                .accept_as(owner.role())
+                .await?
         };
         Ok((owner, link))
     }
@@ -266,6 +282,7 @@ impl<'a> StockCandidateSession<'a> {
                     addresses,
                     server_name: config.server_name.clone(),
                     trust: config.trust(),
+                    carrier_initiator: config.carrier_initiator,
                 },
             ))));
         }
@@ -276,6 +293,7 @@ impl<'a> StockCandidateSession<'a> {
             addresses,
             server_name: config.server_name.clone(),
             trust: config.trust(),
+            carrier_initiator: config.carrier_initiator,
         }))))
     }
 }

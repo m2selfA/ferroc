@@ -45,6 +45,16 @@ fn seeded_uuid(seed: &[u8; 32], tag: u8) -> Uuid {
 
 /// Both hosts derive the identical job and grant from the seed and descriptor.
 fn seeded_grant(root: &str, seed: &[u8; 32], bytes: u64, sha: [u8; 32]) -> ValidatedGrant {
+    seeded_grant_paths(root, root, seed, bytes, sha)
+}
+
+fn seeded_grant_paths(
+    source_root: &str,
+    target_root: &str,
+    seed: &[u8; 32],
+    bytes: u64,
+    sha: [u8; 32],
+) -> ValidatedGrant {
     let job = JobSpec {
         version: crate::fleet::job::JOB_VERSION,
         fleet_id: seeded_uuid(seed, 1),
@@ -52,8 +62,8 @@ fn seeded_grant(root: &str, seed: &[u8; 32], bytes: u64, sha: [u8; 32]) -> Valid
         target_device: device_digest("target-B").unwrap(),
         transfer_id: seeded_uuid(seed, 2),
         file_id: seeded_uuid(seed, 3),
-        source_path: format!("{root}/source/input.bin"),
-        destination_path: format!("{root}/target/output.bin"),
+        source_path: format!("{source_root}/source/input.bin"),
+        destination_path: format!("{target_root}/target/output.bin"),
         bytes_total: bytes,
         sha256: sha,
         overwrite: false,
@@ -97,13 +107,26 @@ fn save(path: &str, value: serde_json::Value) {
     std::fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
 }
 
+fn peer_initiator() -> bool {
+    std::env::var("FERROC_Q2H_CARRIER_INITIATOR").as_deref() == Ok("peerRole")
+}
+
 #[tokio::test]
 #[ignore = "two-host harness: driven by FERROC_Q2H_* environment"]
 async fn two_host_direct_data_environment_driven() {
     let role = var("FERROC_Q2H_ROLE");
     let root = var("FERROC_Q2H_ROOT");
+    let cert_root =
+        std::env::var("FERROC_Q2H_CERT_ROOT").unwrap_or_else(|_| format!("{root}/certs"));
+    let descriptor_root =
+        std::env::var("FERROC_Q2H_DESCRIPTOR_ROOT").unwrap_or_else(|_| root.clone());
+    let job_root = std::env::var("FERROC_Q2H_JOB_ROOT").unwrap_or_else(|_| root.clone());
+    let job_source_root =
+        std::env::var("FERROC_Q2H_JOB_SOURCE_ROOT").unwrap_or_else(|_| job_root.clone());
+    let job_target_root =
+        std::env::var("FERROC_Q2H_JOB_TARGET_ROOT").unwrap_or_else(|_| job_root.clone());
     let out = var("FERROC_Q2H_OUT");
-    let certs = std::path::Path::new(&root).join("certs");
+    let certs = std::path::PathBuf::from(&cert_root);
     if std::env::var("FERROC_Q2H_GEN_CERTS").as_deref() == Ok("1") {
         std::fs::create_dir_all(&certs).unwrap();
         fixture(&certs);
@@ -127,7 +150,67 @@ async fn two_host_direct_data_environment_driven() {
     let addresses = || plan.approve_direct_addresses(local, peer).unwrap();
     let base = std::path::Path::new(&root);
 
-    if role == "target" {
+    if role == "probe-target" || role == "probe-source" {
+        // Carrier-only gate: use a shared absolute path spelling that is valid
+        // on both Unix and Windows, but never open it. File path portability is
+        // a separate JobSpec fixture contract from direct carrier reachability.
+        let grant = seeded_grant_paths(
+            "C:/ferroc-peer-carrier-v1",
+            "C:/ferroc-peer-carrier-v1",
+            &seed,
+            std::env::var("FERROC_Q2H_PROBE_BYTES")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+            if std::env::var("FERROC_Q2H_PROBE_BYTES").is_ok() {
+                [7; 32]
+            } else {
+                [0; 32]
+            },
+        );
+        let link = if role == "probe-target" {
+            crate::fleet::quic_probe::dial_direct_as(
+                &plan,
+                plan.approve_direct_addresses(local, peer).unwrap(),
+                "localhost",
+                trust(&certs, "client", "server"),
+                &grant,
+                Direction::TargetToSource,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("target carrier probe: {error:#}"))
+        } else {
+            let listener = DirectListener::bind(
+                &plan,
+                plan.approve_direct_addresses(local, peer).unwrap(),
+                trust(&certs, "server", "client"),
+                &grant,
+            )
+            .unwrap();
+            listener
+                .accept_as(Direction::SourceToTarget)
+                .await
+                .unwrap_or_else(|error| panic!("source carrier probe: {error:#}"))
+        };
+        // Keep the authenticated carrier alive briefly so the listener's final
+        // READY marker is observable by the dialer before the probe exits. The
+        // real file pump owns the link beyond this point.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(link);
+        save(
+            &out,
+            serde_json::json!({
+                "role": role,
+                "carrier": "direct",
+                "initiator": "peerRole",
+                "grantDigest": hex32(&grant.digest()),
+                "bytes": 0,
+            }),
+        );
+    } else if role == "target" {
+        if !base.exists() {
+            make_directory(base).unwrap();
+        }
         if !base.join("target").exists() {
             make_directory(&base.join("target")).unwrap();
         }
@@ -135,28 +218,55 @@ async fn two_host_direct_data_environment_driven() {
         if !db.exists() {
             drop(new_private(&db).unwrap());
         }
-        let (bytes, sha) = descriptor(&root);
-        let grant = seeded_grant(&root, &seed, bytes, sha);
+        let (bytes, sha) = descriptor(&descriptor_root);
+        let grant = seeded_grant_paths(&job_source_root, &job_target_root, &seed, bytes, sha);
+        eprintln!(
+            "Q2H-GRANT role=target sourcePath={} destinationPath={} digest={}",
+            grant.job().source_path,
+            grant.job().destination_path,
+            hex32(&grant.digest())
+        );
         let rt = Runtime::new(Policy::new(vec![base.join("target")], false).unwrap());
         let host = rt.open_fleet_host(&db, InventoryLimits::default()).unwrap();
         host.resume().unwrap();
-        let server = DirectListener::bind(
-            &plan,
-            addresses(),
-            trust(&certs, "server", "client"),
-            &grant,
-        )
-        .unwrap();
-        save(
-            &format!("{root}/target-addr.json"),
-            serde_json::json!({"addr": server.local_addr().unwrap().to_string()}),
-        );
-        let link = match server.accept().await {
-            Ok(link) => link,
-            Err(error) => panic!("target accept: {error:#}"),
+        let peer_role = peer_initiator();
+        let link = if peer_role {
+            crate::fleet::quic_probe::dial_direct_as(
+                &plan,
+                addresses(),
+                "localhost",
+                trust(&certs, "client", "server"),
+                &grant,
+                Direction::TargetToSource,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("target dial: {error:#}"))
+        } else {
+            let server = DirectListener::bind(
+                &plan,
+                addresses(),
+                trust(&certs, "server", "client"),
+                &grant,
+            )
+            .unwrap();
+            save(
+                &format!("{root}/target-addr.json"),
+                serde_json::json!({"addr": server.local_addr().unwrap().to_string()}),
+            );
+            server
+                .accept()
+                .await
+                .unwrap_or_else(|error| panic!("target accept: {error:#}"))
         };
+        let _ = peer_role;
+
+        #[cfg(target_os = "linux")]
         let receiver = host
             .admit_linux_anonymous_receiver(records(&grant, Direction::TargetToSource))
+            .unwrap();
+        #[cfg(windows)]
+        let receiver = host
+            .admit_receiver(records(&grant, Direction::TargetToSource))
             .unwrap();
         let receipt = run_target(receiver, link).await.unwrap();
         let sql = host.get(&JobKey::from_job(grant.job())).unwrap().unwrap();
@@ -593,10 +703,33 @@ async fn two_host_direct_data_environment_driven() {
             }),
         );
     } else {
+        let (size, sha) = descriptor(&descriptor_root);
+        let grant = seeded_grant_paths(&job_source_root, &job_target_root, &seed, size, sha);
+        eprintln!(
+            "Q2H-GRANT role=source sourcePath={} destinationPath={} digest={}",
+            grant.job().source_path,
+            grant.job().destination_path,
+            hex32(&grant.digest())
+        );
+        let listener = if peer_initiator() {
+            let server = DirectListener::bind(
+                &plan,
+                addresses(),
+                trust(&certs, "server", "client"),
+                &grant,
+            )
+            .unwrap();
+            save(
+                &format!("{root}/source-addr.json"),
+                serde_json::json!({"addr": server.local_addr().unwrap().to_string()}),
+            );
+            Some(server)
+        } else {
+            None
+        };
         if !base.join("source").exists() {
             make_directory(&base.join("source")).unwrap();
         }
-        let (size, sha) = descriptor(&root);
         let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
         std::fs::write(base.join("source/input.bin"), &data).unwrap();
         let digest: [u8; 32] = Sha256::digest(&data).into();
@@ -604,7 +737,6 @@ async fn two_host_direct_data_environment_driven() {
             digest, sha,
             "descriptor does not match the generated source"
         );
-        let grant = seeded_grant(&root, &seed, size, sha);
         let rt = Runtime::new(Policy::new(vec![base.join("source")], false).unwrap());
         let window = SourceWindow::new(
             rt.open_fleet_source(records(&grant, Direction::SourceToTarget))
@@ -612,17 +744,21 @@ async fn two_host_direct_data_environment_driven() {
             8,
         )
         .unwrap();
-        let link = match dial_direct(
-            &plan,
-            addresses(),
-            "localhost",
-            trust(&certs, "client", "server"),
-            &grant,
-        )
-        .await
-        {
-            Ok(link) => link,
-            Err(error) => panic!("source dial: {error:#}"),
+        let link = if let Some(server) = listener {
+            server
+                .accept_as(Direction::SourceToTarget)
+                .await
+                .unwrap_or_else(|error| panic!("source accept: {error:#}"))
+        } else {
+            dial_direct(
+                &plan,
+                addresses(),
+                "localhost",
+                trust(&certs, "client", "server"),
+                &grant,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("source dial: {error:#}"))
         };
         let observed = match run_source(window, link).await {
             Ok(value) => value,

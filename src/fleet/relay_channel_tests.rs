@@ -1,7 +1,7 @@
 #[cfg(all(feature = "fleet-quic", any(windows, target_os = "linux")))]
 #[path = "quic_data_tests.rs"]
 mod quic_data_tests;
-#[cfg(all(feature = "fleet-quic", target_os = "linux"))]
+#[cfg(all(feature = "fleet-quic", any(windows, target_os = "linux")))]
 #[path = "quic_twohost_tests.rs"]
 mod quic_twohost_tests;
 use super::*;

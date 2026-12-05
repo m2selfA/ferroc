@@ -297,6 +297,87 @@ async fn same_observed_sockets_carry_quic_data_without_rebinding() {
     check_file_ladder(true).await;
 }
 
+#[tokio::test]
+#[ignore = "OpenSSL for loopback test certificates"]
+async fn reverse_carrier_initiator_keeps_file_roles() {
+    use crate::fleet::quic_probe::dial_direct_observed_as;
+    let tls = tempfile::tempdir().unwrap();
+    fixture(tls.path());
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    make_directory(&root.join("source")).unwrap();
+    make_directory(&root.join("target")).unwrap();
+    let data = (0..131073).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    std::fs::write(root.join("source/input.bin"), &data).unwrap();
+    let db = root.join("target/host.db");
+    drop(new_private(&db).unwrap());
+    let grant = direct_grant(root, &data);
+    let plan = plan(&Network::direct());
+    let ((source_socket, source_addr), (target_socket, target_addr)) =
+        tokio::join!(observed_socket(&plan), observed_socket(&plan));
+    let source_pair = plan
+        .approve_direct_addresses(source_addr, target_addr)
+        .unwrap();
+    let target_pair = plan
+        .approve_direct_addresses(target_addr, source_addr)
+        .unwrap();
+    let listener = DirectListener::bind_observed(
+        &plan,
+        source_pair,
+        trust(tls.path(), "server", "client"),
+        &grant,
+        source_socket,
+    )
+    .unwrap();
+    let (target_link, source_link) = tokio::join!(
+        dial_direct_observed_as(
+            &plan,
+            target_pair,
+            "localhost",
+            trust(tls.path(), "client", "server"),
+            &grant,
+            target_socket,
+            Direction::TargetToSource,
+        ),
+        listener.accept_as(Direction::SourceToTarget),
+    );
+    let target_link = target_link.unwrap();
+    let source_link = source_link.unwrap();
+    let source_rt = Runtime::new(Policy::new(vec![root.join("source")], false).unwrap());
+    let target_rt = Runtime::new(Policy::new(vec![root.join("target")], false).unwrap());
+    let host = target_rt.open_fleet_host(&db, Limits::default()).unwrap();
+    host.resume().unwrap();
+    let window = SourceWindow::new(
+        source_rt
+            .open_fleet_source(records(&grant, Direction::SourceToTarget))
+            .unwrap(),
+        8,
+    )
+    .unwrap();
+    #[cfg(target_os = "linux")]
+    let receiver = host
+        .admit_linux_anonymous_receiver(records(&grant, Direction::TargetToSource))
+        .unwrap();
+    #[cfg(windows)]
+    let receiver = host
+        .admit_receiver(records(&grant, Direction::TargetToSource))
+        .unwrap();
+    let (source, target) = tokio::join!(
+        Box::pin(run_source(window, source_link)),
+        Box::pin(run_target(receiver, target_link)),
+    );
+    let source = source.unwrap();
+    let target = target.unwrap();
+    assert_eq!(source.receipt(), &target);
+    let sql = host.get(&JobKey::from_job(grant.job())).unwrap().unwrap();
+    assert_eq!(sql.receipt(), Some(&target));
+    assert_eq!(sql.phase(), crate::fleet::state::Phase::Completed);
+    assert_eq!(std::fs::read(root.join("target/output.bin")).unwrap(), data);
+    assert_eq!(host.inventory().unwrap().recorded_usage(), (0, 0));
+    host.close().unwrap();
+    println!("QUIC-REVERSE-CARRIER-SETTLED role=target-dialer bytes=131073");
+}
+
 async fn check_file_ladder(observed: bool) {
     let tls = tempfile::tempdir().unwrap();
     fixture(tls.path());
